@@ -1,6 +1,6 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-
+import httpx
 
 app = FastAPI(
     title="Ampec Register API",
@@ -45,4 +45,15 @@ async def api_test():
     return {
         "success": True,
         "message": "Ampec Register FastAPI backend is working correctly",
+    }
+
+
+
+@app.get("/api/package-test")
+async def package_test():
+    return {
+        "success": True,
+        "package": "httpx",
+        "version": httpx.__version__,
+        "message": "New Python package is installed and working",
     }
