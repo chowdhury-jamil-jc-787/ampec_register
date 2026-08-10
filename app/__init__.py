@@ -1,0 +1,1 @@
+"""Ampec Register application package."""

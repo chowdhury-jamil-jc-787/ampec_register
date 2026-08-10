@@ -1,0 +1,17 @@
+"""User account response contracts."""
+
+from datetime import datetime
+
+from app.schemas.common import APIModel
+
+
+class UserPublic(APIModel):
+    id: int
+    employee_no: str
+    username: str
+    email: str | None
+    full_name: str
+    role: str
+    is_active: bool
+    last_login_at: datetime | None
+    created_at: datetime

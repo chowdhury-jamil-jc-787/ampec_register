@@ -1,0 +1,19 @@
+[project]
+name = "ampec-register"
+version = "1.0.0"
+description = "Ampec employee time and guest monitoring backend"
+requires-python = ">=3.11,<3.14"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+exclude = ["alembic/versions"]
+
+[tool.ruff.lint]
+select = ["E", "F", "UP"]
+ignore = ["B008"]

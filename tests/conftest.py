@@ -1,0 +1,10 @@
+"""Test environment must be configured before application modules are imported."""
+
+import os
+
+os.environ.setdefault("APP_ENV", "testing")
+os.environ.setdefault("DATABASE_URL", "sqlite+pysqlite:///:memory:")
+os.environ.setdefault("JWT_SECRET_KEY", "test-only-secret-key-that-is-longer-than-32-characters")
+os.environ.setdefault("GEOFENCE_ENABLED", "false")
+os.environ.setdefault("TRUSTED_HOSTS", "*")
+os.environ.setdefault("RATE_LIMIT_ENABLED", "false")
