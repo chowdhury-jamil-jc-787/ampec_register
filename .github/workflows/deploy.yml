@@ -1,0 +1,96 @@
+name: Ampec Register CI/CD
+
+on:
+  push:
+    branches:
+      - master
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test FastAPI
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Check Python syntax
+        run: |
+          python -m compileall main.py
+
+      - name: Validate FastAPI application
+        run: |
+          python -c "from main import app; print('Ampec Register FastAPI OK')"
+
+  deploy:
+    name: Deploy to cPanel
+    runs-on: ubuntu-latest
+    needs: test
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Configure SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.CPANEL_SSH_KEY }}
+          CPANEL_HOST: ${{ secrets.CPANEL_HOST }}
+          CPANEL_PORT: ${{ secrets.CPANEL_PORT }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/ampec_register
+          chmod 600 ~/.ssh/ampec_register
+
+          ssh-keyscan -p "$CPANEL_PORT" "$CPANEL_HOST" >> ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+
+      - name: Upload application
+        run: |
+          rsync -az \
+            --exclude=".git/" \
+            --exclude=".github/" \
+            --exclude=".env" \
+            --exclude=".env.*" \
+            --exclude="venv/" \
+            --exclude=".venv/" \
+            --exclude="__pycache__/" \
+            --exclude="tmp/" \
+            --exclude=".well-known/" \
+            --exclude="stderr.log" \
+            -e "ssh -i ~/.ssh/ampec_register -p ${{ secrets.CPANEL_PORT }}" \
+            ./ \
+            "${{ secrets.CPANEL_USER }}@${{ secrets.CPANEL_HOST }}:/home/${{ secrets.CPANEL_USER }}/register.ampecportal.com/"
+
+      - name: Install dependencies and restart application
+        run: |
+          ssh \
+            -i ~/.ssh/ampec_register \
+            -p "${{ secrets.CPANEL_PORT }}" \
+            "${{ secrets.CPANEL_USER }}@${{ secrets.CPANEL_HOST }}" \
+            'cd /home/ampecportal/register.ampecportal.com &&
+             if [ ! -d venv ]; then python3.11 -m venv venv; fi &&
+             ./venv/bin/python -m pip install --upgrade pip &&
+             ./venv/bin/pip install -r requirements.txt &&
+             ./venv/bin/python -c "from main import app; print(\"Production FastAPI validation OK\")" &&
+             mkdir -p tmp &&
+             touch tmp/restart.txt'
+
+      - name: Deployment finished
+        run: |
+          echo "Ampec Register deployment completed successfully."
