@@ -41,7 +41,7 @@ def run_migrations_offline() -> None:
     """
     Run migrations without opening a live database connection.
 
-    Alembic generates SQL statements using the application's
+    Alembics generates SQL statements using the application's
     configured database URL.
     """
 
