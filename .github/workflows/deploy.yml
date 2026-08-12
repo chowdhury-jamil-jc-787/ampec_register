@@ -178,6 +178,6 @@ jobs:
 
       - name: Deployment finished
         run: |
-          echo "=========================================="
+          echo "==========================================="
           echo "Ampec Register deployment successful"
           echo "=========================================="
