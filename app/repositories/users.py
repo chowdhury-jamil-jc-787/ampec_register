@@ -1,5 +1,7 @@
 """User persistence operations."""
 
+from __future__ import annotations
+
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
