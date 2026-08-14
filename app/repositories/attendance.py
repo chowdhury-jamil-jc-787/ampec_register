@@ -1,9 +1,9 @@
 """Attendance persistence operations."""
 
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -120,6 +120,53 @@ def _business_date_start_utc(
     )
 
 
+def _business_date_range_utc(
+    value: date,
+) -> tuple[datetime, datetime]:
+    """
+    Return the exact UTC-naive database boundaries for one configured
+    business date.
+
+    Example:
+
+        business_date:
+            2026-08-14
+
+        BUSINESS_TIMEZONE:
+            Australia/Sydney
+
+    Returns:
+
+        start_at:
+            Sydney 14 Aug 00:00 converted to UTC
+
+        end_at:
+            Sydney 15 Aug 00:00 converted to UTC
+
+    The end boundary is exclusive:
+
+        check_in_at >= start_at
+        check_in_at < end_at
+
+    Calculating both boundaries independently through ZoneInfo also
+    keeps the range correct across daylight-saving transitions.
+    """
+
+    start_at = _business_date_start_utc(
+        value
+    )
+
+    end_at = _business_date_start_utc(
+        value
+        + timedelta(days=1)
+    )
+
+    return (
+        start_at,
+        end_at,
+    )
+
+
 class AttendanceRepository:
     """
     Persistence layer for employee attendance.
@@ -135,6 +182,7 @@ class AttendanceRepository:
     - Existing cursor-based attendance listing
     - Business-day attendance history
     - Attendance session retrieval for a specific business day
+    - Admin dashboard business-day attendance queries
 
     Important:
     Every Clock In -> Clock Out pair remains a separate Attendance row.
@@ -1050,4 +1098,251 @@ class AttendanceRepository:
             self.db.scalars(
                 stmt
             )
+        )
+
+    # ============================================================
+    # Admin Dashboard - Users Who Checked In On Business Day
+    # ============================================================
+
+    def list_user_ids_checked_in_on_business_day(
+        self,
+        *,
+        business_date: date,
+    ) -> list[int]:
+        """
+        Return distinct user IDs that recorded at least one Clock In
+        during the supplied BUSINESS date.
+
+        Important:
+
+        This does NOT mean the employee is still currently Clocked In.
+
+        Example:
+
+            08:00 Clock In
+            12:00 Clock Out
+
+        The employee is still included because they successfully
+        Clocked In during that business day.
+
+        This is used for the dashboard KPI:
+
+            Clocked In Today
+
+        The admin dashboard can later intersect these IDs with active
+        employee accounts so Admin/Operator accounts are not counted
+        as employees if those roles ever use attendance.
+
+        The query runs as DISTINCT user_id in SQL. It does not load
+        complete Attendance rows.
+        """
+
+        start_at, end_at = (
+            _business_date_range_utc(
+                business_date
+            )
+        )
+
+        stmt = (
+            select(
+                Attendance.user_id
+            )
+            .where(
+                Attendance.check_in_at
+                >= start_at,
+                Attendance.check_in_at
+                < end_at,
+            )
+            .distinct()
+            .order_by(
+                Attendance.user_id.asc()
+            )
+        )
+
+        return [
+            int(user_id)
+            for user_id in self.db.scalars(
+                stmt
+            ).all()
+        ]
+
+    def count_users_checked_in_on_business_day(
+        self,
+        *,
+        business_date: date,
+    ) -> int:
+        """
+        Count distinct users that recorded at least one Clock In
+        during the supplied BUSINESS date.
+
+        This is a database COUNT(DISTINCT user_id), so the repository
+        does not need to read all attendance records into Python.
+
+        This method is intentionally role-neutral.
+
+        For the final Admin Dashboard employee KPI, the API layer will
+        use the active employee population so only employee accounts
+        are included.
+        """
+
+        start_at, end_at = (
+            _business_date_range_utc(
+                business_date
+            )
+        )
+
+        stmt = select(
+            func.count(
+                func.distinct(
+                    Attendance.user_id
+                )
+            )
+        ).where(
+            Attendance.check_in_at
+            >= start_at,
+            Attendance.check_in_at
+            < end_at,
+        )
+
+        return int(
+            self.db.scalar(
+                stmt
+            )
+            or 0
+        )
+
+    # ============================================================
+    # Admin Dashboard - Currently Active Attendance
+    # ============================================================
+
+    def list_active_on_business_day(
+        self,
+        *,
+        business_date: date,
+    ) -> list[Attendance]:
+        """
+        Return attendance sessions that are CURRENTLY active and whose
+        Clock In belongs to the supplied BUSINESS date.
+
+        ActiveAttendance is used as the source of truth for an active
+        session.
+
+        Required state:
+
+            ActiveAttendance pointer exists
+            Attendance.status = checked_in
+            Attendance.check_out_at IS NULL
+            check_in_at belongs to business_date
+
+        This prevents:
+
+        - completed sessions from appearing in the live dashboard,
+        - missing_clock_out sessions from appearing as active,
+        - historical sessions from appearing in today's live table.
+
+        Each employee has at most one ActiveAttendance pointer, so the
+        returned rows are suitable for the dashboard's live timer
+        table.
+
+        The Flutter app can calculate:
+
+            current server snapshot
+            -
+            attendance.check_in_at
+
+        and then increase the displayed duration every second.
+
+        No attendance duration is written or modified here.
+        """
+
+        start_at, end_at = (
+            _business_date_range_utc(
+                business_date
+            )
+        )
+
+        stmt = (
+            select(
+                Attendance
+            )
+            .join(
+                ActiveAttendance,
+                ActiveAttendance.attendance_id
+                == Attendance.id,
+            )
+            .where(
+                Attendance.check_in_at
+                >= start_at,
+                Attendance.check_in_at
+                < end_at,
+                Attendance.status
+                == "checked_in",
+                Attendance.check_out_at.is_(
+                    None
+                ),
+            )
+            .order_by(
+                Attendance.check_in_at.asc(),
+                Attendance.id.asc(),
+            )
+        )
+
+        return list(
+            self.db.scalars(
+                stmt
+            )
+        )
+
+    def count_active_on_business_day(
+        self,
+        *,
+        business_date: date,
+    ) -> int:
+        """
+        Return the number of currently active attendance sessions for
+        the supplied BUSINESS date.
+
+        ActiveAttendance is the source of truth.
+
+        This value is useful for the live-table header, while the
+        separate "Clocked In Today" KPI can represent employees who
+        recorded at least one Clock In today, including employees who
+        have already Clocked Out.
+        """
+
+        start_at, end_at = (
+            _business_date_range_utc(
+                business_date
+            )
+        )
+
+        stmt = (
+            select(
+                func.count(
+                    Attendance.id
+                )
+            )
+            .join(
+                ActiveAttendance,
+                ActiveAttendance.attendance_id
+                == Attendance.id,
+            )
+            .where(
+                Attendance.check_in_at
+                >= start_at,
+                Attendance.check_in_at
+                < end_at,
+                Attendance.status
+                == "checked_in",
+                Attendance.check_out_at.is_(
+                    None
+                ),
+            )
+        )
+
+        return int(
+            self.db.scalar(
+                stmt
+            )
+            or 0
         )

@@ -1,4 +1,6 @@
-"""Administrator request contracts."""
+"""Administrator request and dashboard contracts."""
+
+from datetime import date
 
 from pydantic import AwareDatetime, EmailStr, Field
 
@@ -178,4 +180,174 @@ class AdminAttendanceClockOutRequest(APIModel):
             "Clock Out or correction. This reason is stored in "
             "the audit log."
         ),
+    )
+
+
+# ============================================================
+# Administrator Dashboard - Live Attendance Item
+# ============================================================
+
+
+class AdminDashboardActiveAttendance(APIModel):
+    """
+    One employee who is CURRENTLY Clocked In.
+
+    This object is used by the Admin Dashboard live attendance table.
+
+    Important:
+
+    This represents only the employee's current active attendance
+    session.
+
+    It is not an attendance-history summary.
+
+    elapsed_seconds is calculated by the backend using the same
+    server snapshot represented by AdminDashboardResponse.server_now.
+
+    Flutter can then increase elapsed_seconds locally once per second
+    until the dashboard is refreshed.
+
+    This means the mobile application does not need to use the phone's
+    current clock as the source of truth for the starting duration.
+    """
+
+    attendance_id: int = Field(
+        ge=1,
+    )
+
+    user_id: int = Field(
+        ge=1,
+    )
+
+    employee_no: str = Field(
+        min_length=1,
+        max_length=50,
+    )
+
+    username: str = Field(
+        min_length=1,
+        max_length=100,
+    )
+
+    full_name: str = Field(
+        min_length=1,
+        max_length=200,
+    )
+
+    check_in_at: AwareDatetime = Field(
+        description=(
+            "Current active attendance Clock In datetime returned "
+            "with timezone information."
+        ),
+    )
+
+    elapsed_seconds: int = Field(
+        ge=0,
+        description=(
+            "Authoritative elapsed duration at the dashboard response "
+            "snapshot. Flutter may increase this locally once per "
+            "second until the next server refresh."
+        ),
+    )
+
+
+# ============================================================
+# Administrator Dashboard Response
+# ============================================================
+
+
+class AdminDashboardResponse(APIModel):
+    """
+    Administrator dashboard summary.
+
+    KPI definitions
+    ------------------------------------------------------------
+
+    total_employees
+
+        Total ACTIVE users whose role is employee.
+
+        Admin and Operator accounts are excluded.
+
+
+    clocked_in_today
+
+        Number of ACTIVE employee accounts that recorded at least one
+        successful Clock In during the current configured BUSINESS
+        date.
+
+        An employee remains counted even if they later Clocked Out.
+
+
+    not_clocked_in_today
+
+        Number of ACTIVE employee accounts that have not recorded any
+        Clock In during the current configured BUSINESS date.
+
+        Formula:
+
+            total_employees - clocked_in_today
+
+
+    guests_today
+
+        Number of guest visits whose check_in_at belongs to the
+        current configured BUSINESS date.
+
+        Merely registered guests are not counted.
+
+
+    active_now
+
+        Number of employee attendance sessions that are CURRENTLY
+        Clocked In.
+
+        This should normally match the number of rows returned in:
+
+            active_attendance
+
+
+    Time handling
+    ------------------------------------------------------------
+
+    business_date is calculated using BUSINESS_TIMEZONE.
+
+    Normally:
+
+        Australia/Sydney
+
+    server_now is returned as a timezone-aware UTC datetime.
+
+    The Flutter application should use the server-provided
+    elapsed_seconds as the starting point for each live timer.
+    """
+
+    business_date: date
+
+    server_now: AwareDatetime
+
+    total_employees: int = Field(
+        ge=0,
+    )
+
+    clocked_in_today: int = Field(
+        ge=0,
+    )
+
+    not_clocked_in_today: int = Field(
+        ge=0,
+    )
+
+    guests_today: int = Field(
+        ge=0,
+    )
+
+    active_now: int = Field(
+        ge=0,
+    )
+
+    active_attendance: list[
+        AdminDashboardActiveAttendance
+    ] = Field(
+        default_factory=list,
     )
