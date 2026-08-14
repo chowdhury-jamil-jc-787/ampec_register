@@ -2,7 +2,7 @@
 
 Rows are append-oriented: check-in creates a row and check-out completes it.
 The separate ``active_attendance`` table provides a database-enforced single
-open session per employee without relying on a MySQL partial unique index.
+open session per employee without relying on a MySQL partial unique index. 
 """
 
 from datetime import datetime
