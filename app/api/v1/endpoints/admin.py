@@ -922,7 +922,7 @@ def list_guests(
     ] = None,
 ) -> CursorPage[GuestPublic]:
     """
-    List guest visits using cursor-based pagination.
+    List guest visits using cursor-based paginationc.
 
     Accessible by:
     - Admin
