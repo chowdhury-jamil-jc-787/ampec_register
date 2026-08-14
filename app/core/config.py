@@ -20,7 +20,10 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
+    # ============================================================
     # Application
+    # ============================================================
+
     app_name: str = "Ampec Register API"
     app_env: str = "development"
     debug: bool = False
@@ -28,84 +31,277 @@ class Settings(BaseSettings):
     enable_docs: bool = True
     public_base_url: str = "https://register.ampecportal.com"
 
-    # MySQL / MariaDB. DATABASE_URL is an optional override used mainly by CI.
+    # ============================================================
+    # MySQL / MariaDB
+    # ============================================================
+
+    # DATABASE_URL is an optional override used mainly by CI.
     database_url: str | None = None
+
     db_host: str = "127.0.0.1"
-    db_port: int = Field(default=3306, ge=1, le=65535)
+
+    db_port: int = Field(
+        default=3306,
+        ge=1,
+        le=65535,
+    )
+
     db_name: str = "ampec_register"
     db_user: str = "ampec_register"
     db_password: str = ""
     db_charset: str = "utf8mb4"
-    db_pool_size: int = Field(default=5, ge=1, le=50)
-    db_max_overflow: int = Field(default=5, ge=0, le=100)
-    db_pool_timeout_seconds: int = Field(default=30, ge=1, le=300)
-    db_pool_recycle_seconds: int = Field(default=1800, ge=60, le=86400)
 
+    db_pool_size: int = Field(
+        default=5,
+        ge=1,
+        le=50,
+    )
+
+    db_max_overflow: int = Field(
+        default=5,
+        ge=0,
+        le=100,
+    )
+
+    db_pool_timeout_seconds: int = Field(
+        default=30,
+        ge=1,
+        le=300,
+    )
+
+    db_pool_recycle_seconds: int = Field(
+        default=1800,
+        ge=60,
+        le=86400,
+    )
+
+    # ============================================================
     # JWT
+    # ============================================================
+
     jwt_secret_key: str
     jwt_algorithm: str = "HS256"
     jwt_issuer: str = "ampec-register"
     jwt_audience: str = "ampec-register-clients"
-    access_token_minutes: int = Field(default=15, ge=1, le=1440)
-    refresh_token_days: int = Field(default=30, ge=1, le=365)
-    guest_token_hours: int = Field(default=12, ge=1, le=168)
 
+    access_token_minutes: int = Field(
+        default=15,
+        ge=1,
+        le=1440,
+    )
+
+    refresh_token_days: int = Field(
+        default=30,
+        ge=1,
+        le=365,
+    )
+
+    guest_token_hours: int = Field(
+        default=12,
+        ge=1,
+        le=168,
+    )
+
+    # ============================================================
     # Geofence
-    geofence_enabled: bool = True
-    ampec_latitude: float | None = Field(default=None, ge=-90, le=90)
-    ampec_longitude: float | None = Field(default=None, ge=-180, le=180)
-    geofence_radius_meters: float = Field(default=200.0, gt=0, le=5000)
-    max_gps_accuracy_meters: float | None = Field(default=100.0, gt=0, le=5000)
+    # ============================================================
 
-    # HTTP / proxy
+    geofence_enabled: bool = True
+
+    ampec_latitude: float | None = Field(
+        default=None,
+        ge=-90,
+        le=90,
+    )
+
+    ampec_longitude: float | None = Field(
+        default=None,
+        ge=-180,
+        le=180,
+    )
+
+    geofence_radius_meters: float = Field(
+        default=200.0,
+        gt=0,
+        le=5000,
+    )
+
+    max_gps_accuracy_meters: float | None = Field(
+        default=100.0,
+        gt=0,
+        le=5000,
+    )
+
+    # ============================================================
+    # Business Timezone / HTTP / Proxy
+    # ============================================================
+
+    # Attendance business-day decisions MUST use this timezone.
+    #
+    # Example:
+    #
+    # Employee Clock In:
+    #     13 Aug Australia/Sydney
+    #
+    # Employee does not Clock Out.
+    #
+    # On the next Australia/Sydney business day, the old attendance
+    # can be marked as:
+    #
+    #     missing_clock_out
+    #
+    # Device timezone and temporary development GPS location must
+    # not change attendance business-day calculation.
     business_timezone: str = "Australia/Sydney"
+
     cors_origins: str = "*"
-    trusted_hosts: str = "register.ampecportal.com,localhost,127.0.0.1"
+
+    trusted_hosts: str = (
+        "register.ampecportal.com,"
+        "localhost,"
+        "127.0.0.1"
+    )
+
     trust_proxy_headers: bool = False
 
-    # Distributed rate limiting. Redis is optional for local/single-process use.
+    # ============================================================
+    # Distributed Rate Limiting
+    # ============================================================
+
+    # Redis is optional for local/single-process use.
     redis_url: str | None = None
+
     rate_limit_enabled: bool = True
     rate_limit_fail_open: bool = True
-    login_rate_limit: int = Field(default=10, ge=1, le=10000)
-    login_rate_window_seconds: int = Field(default=60, ge=1, le=86400)
-    guest_register_rate_limit: int = Field(default=20, ge=1, le=10000)
-    guest_register_rate_window_seconds: int = Field(default=60, ge=1, le=86400)
 
+    login_rate_limit: int = Field(
+        default=10,
+        ge=1,
+        le=10000,
+    )
+
+    login_rate_window_seconds: int = Field(
+        default=60,
+        ge=1,
+        le=86400,
+    )
+
+    guest_register_rate_limit: int = Field(
+        default=20,
+        ge=1,
+        le=10000,
+    )
+
+    guest_register_rate_window_seconds: int = Field(
+        default=60,
+        ge=1,
+        le=86400,
+    )
+
+    # ============================================================
     # Pagination
-    default_page_size: int = Field(default=50, ge=1, le=500)
-    max_page_size: int = Field(default=200, ge=1, le=1000)
+    # ============================================================
+
+    default_page_size: int = Field(
+        default=50,
+        ge=1,
+        le=500,
+    )
+
+    max_page_size: int = Field(
+        default=200,
+        ge=1,
+        le=1000,
+    )
+
+    # ============================================================
+    # Validation
+    # ============================================================
 
     @field_validator("jwt_secret_key")
     @classmethod
-    def validate_jwt_secret(cls, value: str) -> str:
+    def validate_jwt_secret(
+        cls,
+        value: str,
+    ) -> str:
         if len(value) < 32:
-            raise ValueError("JWT_SECRET_KEY must be at least 32 characters")
+            raise ValueError(
+                "JWT_SECRET_KEY must be at least 32 characters"
+            )
+
         return value
 
     @model_validator(mode="after")
-    def validate_geofence_coordinates(self) -> "Settings":
-        if self.geofence_enabled and (self.ampec_latitude is None or self.ampec_longitude is None):
-            # Development and CI can still start without a configured site when
-            # geofencing is explicitly disabled. Production should configure it.
+    def validate_geofence_coordinates(
+        self,
+    ) -> "Settings":
+        if (
+            self.geofence_enabled
+            and (
+                self.ampec_latitude is None
+                or self.ampec_longitude is None
+            )
+        ):
+            # Development and CI can still start without a
+            # configured site when geofencing is explicitly
+            # disabled. Production must configure coordinates.
             if self.app_env.lower() == "production":
-                raise ValueError("AMPEC_LATITUDE and AMPEC_LONGITUDE are required when geofencing is enabled")
+                raise ValueError(
+                    "AMPEC_LATITUDE and AMPEC_LONGITUDE are "
+                    "required when geofencing is enabled"
+                )
+
         return self
 
+    # ============================================================
+    # Parsed Configuration Helpers
+    # ============================================================
+
     @property
-    def cors_origin_list(self) -> list[str]:
+    def cors_origin_list(
+        self,
+    ) -> list[str]:
         value = self.cors_origins.strip()
-        return ["*"] if value == "*" else [item.strip() for item in value.split(",") if item.strip()]
+
+        if value == "*":
+            return ["*"]
+
+        return [
+            item.strip()
+            for item in value.split(",")
+            if item.strip()
+        ]
 
     @property
-    def trusted_host_list(self) -> list[str]:
+    def trusted_host_list(
+        self,
+    ) -> list[str]:
         value = self.trusted_hosts.strip()
-        return ["*"] if value == "*" else [item.strip() for item in value.split(",") if item.strip()]
 
-    def sqlalchemy_url(self) -> str | URL:
-        """Build a safe SQLAlchemy URL without manual password URL escaping."""
+        if value == "*":
+            return ["*"]
+
+        return [
+            item.strip()
+            for item in value.split(",")
+            if item.strip()
+        ]
+
+    # ============================================================
+    # Database URL
+    # ============================================================
+
+    def sqlalchemy_url(
+        self,
+    ) -> str | URL:
+        """
+        Build a safe SQLAlchemy URL without manually URL-escaping
+        database passwords.
+        """
+
         if self.database_url:
             return self.database_url
+
         return URL.create(
             drivername="mysql+pymysql",
             username=self.db_user,
@@ -113,16 +309,31 @@ class Settings(BaseSettings):
             host=self.db_host,
             port=self.db_port,
             database=self.db_name,
-            query={"charset": self.db_charset},
+            query={
+                "charset": self.db_charset
+            },
         )
 
-    def safe_summary(self) -> dict[str, Any]:
-        """Non-secret settings useful in startup logs and diagnostics."""
+    # ============================================================
+    # Safe Diagnostics
+    # ============================================================
+
+    def safe_summary(
+        self,
+    ) -> dict[str, Any]:
+        """
+        Return non-secret settings suitable for startup logs and
+        diagnostics.
+        """
+
         return {
             "app_env": self.app_env,
             "api_v1_prefix": self.api_v1_prefix,
+            "business_timezone": self.business_timezone,
             "geofence_enabled": self.geofence_enabled,
-            "redis_enabled": bool(self.redis_url),
+            "redis_enabled": bool(
+                self.redis_url
+            ),
             "db_pool_size": self.db_pool_size,
             "db_max_overflow": self.db_max_overflow,
         }
