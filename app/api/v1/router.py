@@ -8,10 +8,16 @@ from app.api.v1.endpoints import (
     audit,
     auth,
     guests,
+    leave_requests,
 )
 
 
 router = APIRouter()
+
+
+# ============================================================
+# Authentication
+# ============================================================
 
 router.include_router(
     auth.router,
@@ -19,11 +25,21 @@ router.include_router(
     tags=["Authentication"],
 )
 
+
+# ============================================================
+# Attendance
+# ============================================================
+
 router.include_router(
     attendance.router,
     prefix="/attendance",
     tags=["Attendance"],
 )
+
+
+# ============================================================
+# Guests
+# ============================================================
 
 router.include_router(
     guests.router,
@@ -31,11 +47,43 @@ router.include_router(
     tags=["Guests"],
 )
 
+
+# ============================================================
+# Leave Management - Employee/User
+# ============================================================
+
+router.include_router(
+    leave_requests.router,
+    prefix="/leave-requests",
+    tags=["Leave Management"],
+)
+
+
+# ============================================================
+# Administration
+# ============================================================
+
 router.include_router(
     admin.router,
     prefix="/admin",
     tags=["Administration"],
 )
+
+
+# ============================================================
+# Leave Management - Administrator
+# ============================================================
+
+router.include_router(
+    leave_requests.admin_router,
+    prefix="/admin/leave-requests",
+    tags=["Admin Leave Management"],
+)
+
+
+# ============================================================
+# Audit
+# ============================================================
 
 router.include_router(
     audit.router,

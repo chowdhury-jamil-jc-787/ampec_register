@@ -120,6 +120,9 @@ def create_user(
             else None
         ),
         full_name=payload.full_name,
+        department=payload.department,
+        position=payload.position,
+        access_page=payload.access_page,
         password_hash=hash_password(
             payload.password
         ),
@@ -143,6 +146,9 @@ def create_user(
             metadata={
                 "role": user.role,
                 "employee_no": user.employee_no,
+                "department": user.department,
+                "position": user.position,
+                "access_page": user.access_page,
             },
         )
 
@@ -200,6 +206,21 @@ def update_user(
             payload.full_name
         )
 
+    if payload.department is not None:
+        user.department = (
+            payload.department
+        )
+
+    if payload.position is not None:
+        user.position = (
+            payload.position
+        )
+
+    if payload.access_page is not None:
+        user.access_page = (
+            payload.access_page
+        )
+
     if payload.role is not None:
         user.role = payload.role
 
@@ -229,6 +250,9 @@ def update_user(
             metadata={
                 "role": user.role,
                 "is_active": user.is_active,
+                "department": user.department,
+                "position": user.position,
+                "access_page": user.access_page,
             },
         )
 

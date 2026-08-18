@@ -1,9 +1,11 @@
-"""End-to-end API flow using SQLite.
+"""End-to-end API flows using SQLite.
 
 Production uses the same service layer on MySQL.
 
 This integration test covers:
 
+Core Attendance / Guest flow
+----------------------------
 - Admin login
 - Employee creation
 - Employee login
@@ -16,6 +18,26 @@ This integration test covers:
 - Attendance status updates
 - Guest registration
 - Guest Clock In / Clock Out
+
+Leave Management flow
+---------------------
+- Employee Leave Request submission
+- Weekend exclusion
+- Backend total-day calculation
+- Duplicate Leave Request date protection
+- My Leave Requests
+- Leave Request detail
+- Pending Leave Request cancellation
+- Resubmission after cancellation
+- Sick Leave submission
+- Doctor certificate upload after submission
+- Employee certificate access
+- Admin Leave Management listing
+- Admin Leave Request detail
+- Admin certificate access
+- Admin approval
+- Admin rejection
+- Employee permission protection for admin Leave Management
 """
 
 from datetime import UTC, datetime, timedelta
@@ -52,6 +74,9 @@ def test_employee_and_guest_core_flow() -> None:
                     employee_no="INTEGRATION-ADMIN",
                     username="integration-admin",
                     full_name="Integration Admin",
+                    department="Management",
+                    position="Administrator",
+                    access_page="admin",
                     password_hash=hash_password(
                         "Integration-password-123"
                     ),
@@ -96,6 +121,9 @@ def test_employee_and_guest_core_flow() -> None:
             "employee_no": "INTEGRATION-E001",
             "username": "integration-employee",
             "full_name": "Integration Employee",
+            "department": "Production",
+            "position": "Operator",
+            "access_page": "employee",
             "password": "Integration-password-456",
             "role": "employee",
         },
@@ -611,3 +639,881 @@ def test_employee_and_guest_core_flow() -> None:
     )
 
     assert guest_out.status_code == 200
+
+
+def test_leave_management_flow(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    # ============================================================
+    # Database Setup
+    # ============================================================
+
+    Base.metadata.create_all(
+        engine
+    )
+
+    # ------------------------------------------------------------
+    # Certificate uploads must stay inside pytest's temporary
+    # directory rather than creating files in the project.
+    # ------------------------------------------------------------
+
+    monkeypatch.setenv(
+        "LEAVE_UPLOAD_DIR",
+        str(
+            tmp_path
+            / "leave_certificates"
+        ),
+    )
+
+    with SessionLocal() as db:
+        # --------------------------------------------------------
+        # Leave Administrator
+        # --------------------------------------------------------
+
+        admin = (
+            db.query(User)
+            .filter(
+                User.username
+                == "leave-integration-admin"
+            )
+            .first()
+        )
+
+        if admin is None:
+            db.add(
+                User(
+                    employee_no=(
+                        "LEAVE-INTEGRATION-ADMIN"
+                    ),
+                    username=(
+                        "leave-integration-admin"
+                    ),
+                    full_name=(
+                        "Leave Integration Admin"
+                    ),
+                    department="Management",
+                    position="Administrator",
+                    access_page="admin",
+                    password_hash=hash_password(
+                        "Leave-integration-admin-123"
+                    ),
+                    role="admin",
+                    is_active=True,
+                )
+            )
+
+        # --------------------------------------------------------
+        # Leave Employee
+        # --------------------------------------------------------
+
+        employee = (
+            db.query(User)
+            .filter(
+                User.username
+                == "leave-integration-employee"
+            )
+            .first()
+        )
+
+        if employee is None:
+            db.add(
+                User(
+                    employee_no=(
+                        "LEAVE-INTEGRATION-E001"
+                    ),
+                    username=(
+                        "leave-integration-employee"
+                    ),
+                    full_name=(
+                        "Leave Integration Employee"
+                    ),
+                    department="Production",
+                    position="Operator",
+                    access_page="employee",
+                    password_hash=hash_password(
+                        "Leave-integration-employee-123"
+                    ),
+                    role="employee",
+                    is_active=True,
+                )
+            )
+
+        db.commit()
+
+    client = TestClient(
+        app
+    )
+
+    # ============================================================
+    # Admin Login
+    # ============================================================
+
+    admin_login = client.post(
+        "/api/v1/auth/login",
+        json={
+            "username": (
+                "leave-integration-admin"
+            ),
+            "password": (
+                "Leave-integration-admin-123"
+            ),
+        },
+    )
+
+    assert (
+        admin_login.status_code
+        == 200
+    )
+
+    admin_headers = {
+        "Authorization": (
+            f"Bearer "
+            f"{admin_login.json()['access_token']}"
+        )
+    }
+
+    # ============================================================
+    # Employee Login
+    # ============================================================
+
+    employee_login = client.post(
+        "/api/v1/auth/login",
+        json={
+            "username": (
+                "leave-integration-employee"
+            ),
+            "password": (
+                "Leave-integration-employee-123"
+            ),
+        },
+    )
+
+    assert (
+        employee_login.status_code
+        == 200
+    )
+
+    employee_headers = {
+        "Authorization": (
+            f"Bearer "
+            f"{employee_login.json()['access_token']}"
+        )
+    }
+
+    # ============================================================
+    # Submit Annual Leave Including Weekend
+    # ============================================================
+
+    # Calendar:
+    #
+    # Friday     21 Aug 2026
+    # Saturday   22 Aug 2026
+    # Sunday     23 Aug 2026
+    # Monday     24 Aug 2026
+    #
+    # Backend must store/count only:
+    #
+    # Friday
+    # Monday
+    #
+    # total_days = 2
+    # ------------------------------------------------------------
+
+    annual_leave = client.post(
+        "/api/v1/leave-requests",
+        headers=employee_headers,
+        json={
+            "leave_type": "annual_leave",
+            "dates": [
+                "2026-08-21",
+                "2026-08-22",
+                "2026-08-23",
+                "2026-08-24",
+            ],
+            "reason": (
+                "Annual leave integration test"
+            ),
+        },
+    )
+
+    assert (
+        annual_leave.status_code
+        == 201
+    )
+
+    annual_body = (
+        annual_leave.json()
+    )
+
+    annual_leave_id = (
+        annual_body["id"]
+    )
+
+    assert (
+        annual_body["leave_type"]
+        == "annual_leave"
+    )
+
+    assert (
+        annual_body["status"]
+        == "pending"
+    )
+
+    assert (
+        annual_body["certificate_status"]
+        == "not_required"
+    )
+
+    assert (
+        annual_body["start_date"]
+        == "2026-08-21"
+    )
+
+    assert (
+        annual_body["end_date"]
+        == "2026-08-24"
+    )
+
+    assert (
+        annual_body["total_days"]
+        == 2
+    )
+
+    stored_dates = [
+        item["leave_date"]
+        for item in annual_body["dates"]
+    ]
+
+    assert stored_dates == [
+        "2026-08-21",
+        "2026-08-24",
+    ]
+
+    assert (
+        "2026-08-22"
+        not in stored_dates
+    )
+
+    assert (
+        "2026-08-23"
+        not in stored_dates
+    )
+
+    # ============================================================
+    # Duplicate Active Leave Date Must Be Rejected
+    # ============================================================
+
+    duplicate_leave = client.post(
+        "/api/v1/leave-requests",
+        headers=employee_headers,
+        json={
+            "leave_type": "casual_leave",
+            "dates": [
+                "2026-08-21",
+            ],
+            "reason": (
+                "This conflicts with the "
+                "existing annual leave"
+            ),
+        },
+    )
+
+    assert (
+        duplicate_leave.status_code
+        == 409
+    )
+
+    # ============================================================
+    # My Leave Requests
+    # ============================================================
+
+    my_leave_requests = client.get(
+        "/api/v1/leave-requests",
+        headers=employee_headers,
+    )
+
+    assert (
+        my_leave_requests.status_code
+        == 200
+    )
+
+    my_leave_body = (
+        my_leave_requests.json()
+    )
+
+    assert "items" in my_leave_body
+
+    assert "has_more" in my_leave_body
+
+    assert "next_cursor_id" in my_leave_body
+
+    assert any(
+        item["id"]
+        == annual_leave_id
+        for item in my_leave_body["items"]
+    )
+
+    # ============================================================
+    # My Leave Request Detail
+    # ============================================================
+
+    annual_detail = client.get(
+        (
+            "/api/v1/leave-requests/"
+            f"{annual_leave_id}"
+        ),
+        headers=employee_headers,
+    )
+
+    assert (
+        annual_detail.status_code
+        == 200
+    )
+
+    assert (
+        annual_detail.json()["id"]
+        == annual_leave_id
+    )
+
+    assert (
+        annual_detail.json()["total_days"]
+        == 2
+    )
+
+    # ============================================================
+    # Cancel Pending Leave
+    # ============================================================
+
+    cancel_annual = client.patch(
+        (
+            "/api/v1/leave-requests/"
+            f"{annual_leave_id}/cancel"
+        ),
+        headers=employee_headers,
+        json={
+            "reason": (
+                "Integration test cancellation"
+            ),
+        },
+    )
+
+    assert (
+        cancel_annual.status_code
+        == 200
+    )
+
+    assert (
+        cancel_annual.json()["status"]
+        == "cancelled"
+    )
+
+    assert (
+        cancel_annual.json()["cancelled_at"]
+        is not None
+    )
+
+    # ============================================================
+    # Cancelled Leave Must No Longer Block The Date
+    # ============================================================
+
+    replacement_leave = client.post(
+        "/api/v1/leave-requests",
+        headers=employee_headers,
+        json={
+            "leave_type": "casual_leave",
+            "dates": [
+                "2026-08-21",
+            ],
+            "reason": (
+                "Replacement request after "
+                "cancellation"
+            ),
+        },
+    )
+
+    assert (
+        replacement_leave.status_code
+        == 201
+    )
+
+    replacement_leave_id = (
+        replacement_leave.json()["id"]
+    )
+
+    assert (
+        replacement_leave.json()["status"]
+        == "pending"
+    )
+
+    assert (
+        replacement_leave.json()["total_days"]
+        == 1
+    )
+
+    # ============================================================
+    # Submit Sick Leave
+    # ============================================================
+
+    sick_leave = client.post(
+        "/api/v1/leave-requests",
+        headers=employee_headers,
+        json={
+            "leave_type": "sick_leave",
+            "dates": [
+                "2026-08-25",
+            ],
+            "reason": (
+                "Medical leave integration test"
+            ),
+        },
+    )
+
+    assert (
+        sick_leave.status_code
+        == 201
+    )
+
+    sick_leave_body = (
+        sick_leave.json()
+    )
+
+    sick_leave_id = (
+        sick_leave_body["id"]
+    )
+
+    assert (
+        sick_leave_body["status"]
+        == "pending"
+    )
+
+    assert (
+        sick_leave_body[
+            "certificate_status"
+        ]
+        == "pending"
+    )
+
+    assert (
+        sick_leave_body["attachments"]
+        == []
+    )
+
+    # ============================================================
+    # Upload Doctor Certificate Later
+    # ============================================================
+
+    certificate_bytes = (
+        b"\xff\xd8\xff"
+        b"AMPEC-REGISTER-TEST-CERTIFICATE"
+        b"\xff\xd9"
+    )
+
+    certificate_upload = client.post(
+        (
+            "/api/v1/leave-requests/"
+            f"{sick_leave_id}/certificate"
+        ),
+        headers=employee_headers,
+        files={
+            "file": (
+                "doctor-certificate.jpg",
+                certificate_bytes,
+                "image/jpeg",
+            )
+        },
+    )
+
+    assert (
+        certificate_upload.status_code
+        == 201
+    )
+
+    certificate_body = (
+        certificate_upload.json()
+    )
+
+    assert (
+        certificate_body["success"]
+        is True
+    )
+
+    assert (
+        certificate_body[
+            "certificate_status"
+        ]
+        == "uploaded"
+    )
+
+    attachment = (
+        certificate_body["attachment"]
+    )
+
+    attachment_id = (
+        attachment["id"]
+    )
+
+    assert (
+        attachment["leave_request_id"]
+        == sick_leave_id
+    )
+
+    assert (
+        attachment["attachment_type"]
+        == "medical_certificate"
+    )
+
+    assert (
+        attachment["original_file_name"]
+        == "doctor-certificate.jpg"
+    )
+
+    assert (
+        attachment["content_type"]
+        == "image/jpeg"
+    )
+
+    assert (
+        attachment["file_size_bytes"]
+        == len(
+            certificate_bytes
+        )
+    )
+
+    # ============================================================
+    # Sick Leave Detail Must Show Uploaded Certificate
+    # ============================================================
+
+    sick_detail = client.get(
+        (
+            "/api/v1/leave-requests/"
+            f"{sick_leave_id}"
+        ),
+        headers=employee_headers,
+    )
+
+    assert (
+        sick_detail.status_code
+        == 200
+    )
+
+    assert (
+        sick_detail.json()[
+            "certificate_status"
+        ]
+        == "uploaded"
+    )
+
+    assert any(
+        item["id"]
+        == attachment_id
+        for item in sick_detail.json()[
+            "attachments"
+        ]
+    )
+
+    # ============================================================
+    # Employee Can Securely View Own Certificate
+    # ============================================================
+
+    employee_certificate = client.get(
+        (
+            "/api/v1/leave-requests/"
+            f"{sick_leave_id}/attachments/"
+            f"{attachment_id}"
+        ),
+        headers=employee_headers,
+    )
+
+    assert (
+        employee_certificate.status_code
+        == 200
+    )
+
+    assert (
+        employee_certificate.content
+        == certificate_bytes
+    )
+
+    assert (
+        employee_certificate.headers[
+            "content-type"
+        ].startswith(
+            "image/jpeg"
+        )
+    )
+
+    # ============================================================
+    # Employee Must Not Access Admin Leave Management
+    # ============================================================
+
+    employee_admin_attempt = client.get(
+        "/api/v1/admin/leave-requests",
+        headers=employee_headers,
+    )
+
+    assert (
+        employee_admin_attempt.status_code
+        == 403
+    )
+
+    # ============================================================
+    # Admin - List Pending Leave Requests
+    # ============================================================
+
+    admin_pending = client.get(
+        (
+            "/api/v1/admin/leave-requests"
+            "?status=pending"
+        ),
+        headers=admin_headers,
+    )
+
+    assert (
+        admin_pending.status_code
+        == 200
+    )
+
+    admin_pending_body = (
+        admin_pending.json()
+    )
+
+    assert any(
+        item["id"]
+        == sick_leave_id
+        for item in admin_pending_body[
+            "items"
+        ]
+    )
+
+    assert any(
+        item["id"]
+        == replacement_leave_id
+        for item in admin_pending_body[
+            "items"
+        ]
+    )
+
+    # ============================================================
+    # Admin - Leave Request Detail
+    # ============================================================
+
+    admin_sick_detail = client.get(
+        (
+            "/api/v1/admin/leave-requests/"
+            f"{sick_leave_id}"
+        ),
+        headers=admin_headers,
+    )
+
+    assert (
+        admin_sick_detail.status_code
+        == 200
+    )
+
+    assert (
+        admin_sick_detail.json()["id"]
+        == sick_leave_id
+    )
+
+    assert (
+        admin_sick_detail.json()[
+            "certificate_status"
+        ]
+        == "uploaded"
+    )
+
+    assert (
+        admin_sick_detail.json()[
+            "applicant"
+        ]["username"]
+        == "leave-integration-employee"
+    )
+
+    # ============================================================
+    # Admin Can Securely View Doctor Certificate
+    # ============================================================
+
+    admin_certificate = client.get(
+        (
+            "/api/v1/admin/leave-requests/"
+            f"{sick_leave_id}/attachments/"
+            f"{attachment_id}"
+        ),
+        headers=admin_headers,
+    )
+
+    assert (
+        admin_certificate.status_code
+        == 200
+    )
+
+    assert (
+        admin_certificate.content
+        == certificate_bytes
+    )
+
+    # ============================================================
+    # Admin Approves Sick Leave
+    # ============================================================
+
+    approve_sick = client.patch(
+        (
+            "/api/v1/admin/leave-requests/"
+            f"{sick_leave_id}/approve"
+        ),
+        headers=admin_headers,
+        json={
+            "note": (
+                "Certificate reviewed and "
+                "leave approved"
+            ),
+        },
+    )
+
+    assert (
+        approve_sick.status_code
+        == 200
+    )
+
+    approved_body = (
+        approve_sick.json()
+    )
+
+    assert (
+        approved_body["status"]
+        == "approved"
+    )
+
+    assert (
+        approved_body[
+            "approved_by_user_id"
+        ]
+        is not None
+    )
+
+    assert (
+        approved_body["approved_at"]
+        is not None
+    )
+
+    assert (
+        approved_body[
+            "certificate_status"
+        ]
+        == "uploaded"
+    )
+
+    # ============================================================
+    # Approved Request Cannot Be Approved Again
+    # ============================================================
+
+    approve_again = client.patch(
+        (
+            "/api/v1/admin/leave-requests/"
+            f"{sick_leave_id}/approve"
+        ),
+        headers=admin_headers,
+        json={
+            "note": "Duplicate approval attempt",
+        },
+    )
+
+    assert (
+        approve_again.status_code
+        == 409
+    )
+
+    # ============================================================
+    # Admin Rejects Another Pending Leave Request
+    # ============================================================
+
+    reject_replacement = client.patch(
+        (
+            "/api/v1/admin/leave-requests/"
+            f"{replacement_leave_id}/reject"
+        ),
+        headers=admin_headers,
+        json={
+            "reason": (
+                "Integration test rejection"
+            ),
+        },
+    )
+
+    assert (
+        reject_replacement.status_code
+        == 200
+    )
+
+    rejected_body = (
+        reject_replacement.json()
+    )
+
+    assert (
+        rejected_body["status"]
+        == "rejected"
+    )
+
+    assert (
+        rejected_body[
+            "rejected_by_user_id"
+        ]
+        is not None
+    )
+
+    assert (
+        rejected_body["rejected_at"]
+        is not None
+    )
+
+    assert (
+        rejected_body[
+            "rejection_reason"
+        ]
+        == "Integration test rejection"
+    )
+
+    # ============================================================
+    # Final Employee Leave History
+    # ============================================================
+
+    final_leave_list = client.get(
+        "/api/v1/leave-requests",
+        headers=employee_headers,
+    )
+
+    assert (
+        final_leave_list.status_code
+        == 200
+    )
+
+    final_items = (
+        final_leave_list.json()["items"]
+    )
+
+    final_by_id = {
+        item["id"]: item
+        for item in final_items
+    }
+
+    assert (
+        final_by_id[
+            annual_leave_id
+        ]["status"]
+        == "cancelled"
+    )
+
+    assert (
+        final_by_id[
+            sick_leave_id
+        ]["status"]
+        == "approved"
+    )
+
+    assert (
+        final_by_id[
+            replacement_leave_id
+        ]["status"]
+        == "rejected"
+    )

@@ -8,14 +8,21 @@ from app.models.active_attendance import ActiveAttendance
 from app.models.attendance import Attendance
 from app.models.audit_event import AuditEvent
 from app.models.guest_visit import GuestVisit
+from app.models.leave_attachment import LeaveAttachment
+from app.models.leave_request import LeaveRequest
+from app.models.leave_request_date import LeaveRequestDate
 from app.models.refresh_token import RefreshToken
 from app.models.user import User
+
 
 __all__ = [
     "ActiveAttendance",
     "Attendance",
     "AuditEvent",
     "GuestVisit",
+    "LeaveAttachment",
+    "LeaveRequest",
+    "LeaveRequestDate",
     "RefreshToken",
     "User",
 ]

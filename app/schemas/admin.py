@@ -31,6 +31,23 @@ class UserCreateRequest(APIModel):
         max_length=200,
     )
 
+    department: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=100,
+    )
+
+    position: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=150,
+    )
+
+    access_page: str = Field(
+        default="employee",
+        pattern=r"^(admin|employee)$",
+    )
+
     password: str = Field(
         min_length=12,
         max_length=256,
@@ -49,6 +66,23 @@ class UserUpdateRequest(APIModel):
         default=None,
         min_length=2,
         max_length=200,
+    )
+
+    department: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=100,
+    )
+
+    position: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=150,
+    )
+
+    access_page: str | None = Field(
+        default=None,
+        pattern=r"^(admin|employee)$",
     )
 
     role: str | None = Field(
