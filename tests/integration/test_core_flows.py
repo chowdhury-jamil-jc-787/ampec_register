@@ -38,9 +38,17 @@ Leave Management flow
 - Admin approval
 - Admin rejection
 - Employee permission protection for admin Leave Management
+- New Admin Dashboard KPI contract
+- Session-based Total Clock In / Total Clock Out
+- Today Attendance session list
+- Pending Leave notification count
+- Admin Leave Calendar
+- Approved-only Leave Calendar filtering
+- Leave Calendar date-range validation
 """
 
 from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from fastapi.testclient import TestClient
 
@@ -192,6 +200,10 @@ def test_employee_and_guest_core_flow() -> None:
     assert (
         check_in.json()["attendance"]["status"]
         == "checked_in"
+    )
+
+    first_attendance_id = (
+        check_in.json()["attendance"]["id"]
     )
 
     # ============================================================
@@ -639,6 +651,173 @@ def test_employee_and_guest_core_flow() -> None:
     )
 
     assert guest_out.status_code == 200
+
+    # ============================================================
+    # New Administrator Dashboard Contract
+    # ============================================================
+
+    dashboard = client.get(
+        "/api/v1/admin/dashboard",
+        headers=admin_headers,
+    )
+
+    assert dashboard.status_code == 200
+
+    dashboard_body = (
+        dashboard.json()
+    )
+
+    assert "business_date" in dashboard_body
+    assert "server_now" in dashboard_body
+    assert "total_clock_in_today" in dashboard_body
+    assert "total_clock_out_today" in dashboard_body
+    assert "guests_today" in dashboard_body
+    assert "leave_today" in dashboard_body
+    assert "pending_leave_requests" in dashboard_body
+    assert "today_attendance" in dashboard_body
+    assert "leave_today_users" in dashboard_body
+
+    assert "total_employees" not in dashboard_body
+    assert "clocked_in_today" not in dashboard_body
+    assert "not_clocked_in_today" not in dashboard_body
+    assert "active_now" not in dashboard_body
+    assert "active_attendance" not in dashboard_body
+
+    dashboard_server_now = (
+        datetime.fromisoformat(
+            dashboard_body[
+                "server_now"
+            ].replace(
+                "Z",
+                "+00:00",
+            )
+        )
+    )
+
+    expected_business_date = (
+        dashboard_server_now
+        .astimezone(
+            ZoneInfo(
+                "Australia/Sydney"
+            )
+        )
+        .date()
+        .isoformat()
+    )
+
+    assert (
+        dashboard_body["business_date"]
+        == expected_business_date
+    )
+
+    assert (
+        dashboard_body[
+            "total_clock_in_today"
+        ]
+        >= 2
+    )
+
+    assert (
+        dashboard_body[
+            "total_clock_out_today"
+        ]
+        >= 2
+    )
+
+    assert (
+        dashboard_body[
+            "guests_today"
+        ]
+        >= 1
+    )
+
+    assert (
+        dashboard_body[
+            "leave_today"
+        ]
+        >= 0
+    )
+
+    assert (
+        dashboard_body[
+            "pending_leave_requests"
+        ]
+        >= 0
+    )
+
+    today_attendance_by_id = {
+        item["attendance_id"]: item
+        for item in dashboard_body[
+            "today_attendance"
+        ]
+    }
+
+    assert (
+        first_attendance_id
+        in today_attendance_by_id
+    )
+
+    assert (
+        new_day_attendance_id
+        in today_attendance_by_id
+    )
+
+    first_dashboard_session = (
+        today_attendance_by_id[
+            first_attendance_id
+        ]
+    )
+
+    assert (
+        first_dashboard_session["status"]
+        == "checked_out"
+    )
+
+    assert (
+        first_dashboard_session[
+            "check_out_at"
+        ]
+        is not None
+    )
+
+    assert (
+        first_dashboard_session[
+            "duration_seconds"
+        ]
+        >= 0
+    )
+
+    new_day_dashboard_session = (
+        today_attendance_by_id[
+            new_day_attendance_id
+        ]
+    )
+
+    assert (
+        new_day_dashboard_session["status"]
+        == "checked_out"
+    )
+
+    assert (
+        new_day_dashboard_session[
+            "check_out_at"
+        ]
+        is not None
+    )
+
+    assert (
+        new_day_dashboard_session[
+            "duration_seconds"
+        ]
+        >= 0
+    )
+
+    assert isinstance(
+        dashboard_body[
+            "leave_today_users"
+        ],
+        list,
+    )
 
 
 def test_leave_management_flow(
@@ -1258,6 +1437,49 @@ def test_leave_management_flow(
     )
 
     # ============================================================
+    # Employee Must Not Access Admin Leave Calendar
+    # ============================================================
+
+    employee_calendar_attempt = client.get(
+        (
+            "/api/v1/admin/leave-calendar"
+            "?start_date=2026-08-01"
+            "&end_date=2026-08-31"
+        ),
+        headers=employee_headers,
+    )
+
+    assert (
+        employee_calendar_attempt.status_code
+        == 403
+    )
+
+    # ============================================================
+    # Dashboard Pending Leave Notification Count
+    # ============================================================
+
+    dashboard_before_review = client.get(
+        "/api/v1/admin/dashboard",
+        headers=admin_headers,
+    )
+
+    assert (
+        dashboard_before_review.status_code
+        == 200
+    )
+
+    pending_before_review = (
+        dashboard_before_review.json()[
+            "pending_leave_requests"
+        ]
+    )
+
+    assert (
+        pending_before_review
+        >= 2
+    )
+
+    # ============================================================
     # Admin - List Pending Leave Requests
     # ============================================================
 
@@ -1472,6 +1694,196 @@ def test_leave_management_flow(
             "rejection_reason"
         ]
         == "Integration test rejection"
+    )
+
+    # ============================================================
+    # Dashboard Pending Count Must Decrease After Review
+    # ============================================================
+
+    dashboard_after_review = client.get(
+        "/api/v1/admin/dashboard",
+        headers=admin_headers,
+    )
+
+    assert (
+        dashboard_after_review.status_code
+        == 200
+    )
+
+    pending_after_review = (
+        dashboard_after_review.json()[
+            "pending_leave_requests"
+        ]
+    )
+
+    assert (
+        pending_after_review
+        == pending_before_review - 2
+    )
+
+    # ============================================================
+    # Admin Leave Calendar - Approved Leave Only
+    # ============================================================
+
+    leave_calendar = client.get(
+        (
+            "/api/v1/admin/leave-calendar"
+            "?start_date=2026-08-01"
+            "&end_date=2026-08-31"
+        ),
+        headers=admin_headers,
+    )
+
+    assert (
+        leave_calendar.status_code
+        == 200
+    )
+
+    leave_calendar_body = (
+        leave_calendar.json()
+    )
+
+    assert (
+        leave_calendar_body["start_date"]
+        == "2026-08-01"
+    )
+
+    assert (
+        leave_calendar_body["end_date"]
+        == "2026-08-31"
+    )
+
+    assert isinstance(
+        leave_calendar_body["items"],
+        list,
+    )
+
+    sick_calendar_items = [
+        item
+        for item
+        in leave_calendar_body["items"]
+        if (
+            item["leave_request_id"]
+            == sick_leave_id
+        )
+    ]
+
+    assert len(
+        sick_calendar_items
+    ) == 1
+
+    sick_calendar_item = (
+        sick_calendar_items[0]
+    )
+
+    assert (
+        sick_calendar_item["leave_date"]
+        == "2026-08-25"
+    )
+
+    assert (
+        sick_calendar_item["user_id"]
+        == approved_body["user_id"]
+    )
+
+    assert (
+        sick_calendar_item["employee_no"]
+        == "LEAVE-INTEGRATION-E001"
+    )
+
+    assert (
+        sick_calendar_item["username"]
+        == "leave-integration-employee"
+    )
+
+    assert (
+        sick_calendar_item["full_name"]
+        == "Leave Integration Employee"
+    )
+
+    assert (
+        sick_calendar_item["department"]
+        == "Production"
+    )
+
+    assert (
+        sick_calendar_item["position"]
+        == "Operator"
+    )
+
+    assert (
+        sick_calendar_item["leave_type"]
+        == "sick_leave"
+    )
+
+    assert (
+        sick_calendar_item["other_leave_type"]
+        is None
+    )
+
+    assert (
+        sick_calendar_item["start_date"]
+        == "2026-08-25"
+    )
+
+    assert (
+        sick_calendar_item["end_date"]
+        == "2026-08-25"
+    )
+
+    assert (
+        sick_calendar_item["total_days"]
+        == 1
+    )
+
+    assert not any(
+        item["leave_request_id"]
+        == annual_leave_id
+        for item
+        in leave_calendar_body["items"]
+    )
+
+    assert not any(
+        item["leave_request_id"]
+        == replacement_leave_id
+        for item
+        in leave_calendar_body["items"]
+    )
+
+    # ============================================================
+    # Leave Calendar - Invalid Date Order
+    # ============================================================
+
+    invalid_calendar_range = client.get(
+        (
+            "/api/v1/admin/leave-calendar"
+            "?start_date=2026-08-31"
+            "&end_date=2026-08-01"
+        ),
+        headers=admin_headers,
+    )
+
+    assert (
+        invalid_calendar_range.status_code
+        == 422
+    )
+
+    # ============================================================
+    # Leave Calendar - Maximum 366 Days
+    # ============================================================
+
+    oversized_calendar_range = client.get(
+        (
+            "/api/v1/admin/leave-calendar"
+            "?start_date=2026-01-01"
+            "&end_date=2027-01-02"
+        ),
+        headers=admin_headers,
+    )
+
+    assert (
+        oversized_calendar_range.status_code
+        == 422
     )
 
     # ============================================================

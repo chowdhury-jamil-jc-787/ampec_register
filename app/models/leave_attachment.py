@@ -16,7 +16,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base
 from app.db.model_mixins import BigIntPrimaryKeyMixin, TimestampMixin
-from app.db.types import DATETIME_UTC
+from app.db.types import BIGINT, DATETIME_UTC
 
 
 class LeaveAttachment(
@@ -103,7 +103,23 @@ class LeaveAttachment(
         nullable=False,
     )
 
+    # ============================================================
+    # File Size
+    #
+    # Migration 0004_leave_management created this database column
+    # as BIGINT.
+    #
+    # Using BIGINT here keeps SQLAlchemy metadata exactly aligned
+    # with the existing MySQL schema and prevents Alembic from
+    # incorrectly detecting:
+    #
+    #     BIGINT -> Integer
+    #
+    # as a pending schema change.
+    # ============================================================
+
     file_size_bytes: Mapped[int] = mapped_column(
+        BIGINT,
         nullable=False,
     )
 

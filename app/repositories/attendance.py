@@ -145,8 +145,8 @@ def _business_date_range_utc(
 
     The end boundary is exclusive:
 
-        check_in_at >= start_at
-        check_in_at < end_at
+        timestamp >= start_at
+        timestamp < end_at
 
     Calculating both boundaries independently through ZoneInfo also
     keeps the range correct across daylight-saving transitions.
@@ -192,6 +192,14 @@ class AttendanceRepository:
         08:00 -> 08:30 = attendance row #1
         08:45 -> 09:20 = attendance row #2
         09:30 -> 10:15 = attendance row #3
+
+    Therefore the new Admin Dashboard KPIs:
+
+        Total Clock In
+        Total Clock Out
+
+    deliberately count attendance SESSIONS rather than distinct
+    employees.
 
     If an employee forgets to Clock Out, the original attendance row
     remains permanently stored.
@@ -749,16 +757,6 @@ class AttendanceRepository:
         if limit <= 0:
             return []
 
-        # --------------------------------------------------------
-        # Internal scan size.
-        #
-        # An employee may Clock In/Out several times per day, so we
-        # fetch more rows than requested business days.
-        #
-        # The query remains bounded and continues using keyset
-        # pagination if additional rows are required.
-        # --------------------------------------------------------
-
         batch_size = max(
             100,
             min(
@@ -773,17 +771,6 @@ class AttendanceRepository:
 
         cursor_check_in_at: datetime | None = None
         cursor_id: int | None = None
-
-        # --------------------------------------------------------
-        # Convert before_date into the exact UTC boundary of the
-        # business day.
-        #
-        # This lets the database use:
-        #
-        #     user_id + check_in_at
-        #
-        # rather than applying a SQL function to every row.
-        # --------------------------------------------------------
 
         before_utc = (
             _business_date_start_utc(
@@ -810,14 +797,6 @@ class AttendanceRepository:
                     Attendance.check_in_at
                     < before_utc
                 )
-
-            # ----------------------------------------------------
-            # Keyset cursor for subsequent internal batches.
-            #
-            # Ordering by both timestamp and ID makes pagination
-            # deterministic even if two records have exactly the
-            # same Clock In timestamp.
-            # ----------------------------------------------------
 
             if (
                 cursor_check_in_at
@@ -868,11 +847,6 @@ class AttendanceRepository:
                     )
                 )
 
-                # Defensive check.
-                #
-                # before_utc already performs this filtering at the
-                # database level, but keeping this ensures business
-                # date semantics remain correct.
                 if (
                     before_date is not None
                     and business_date >= before_date
@@ -898,11 +872,6 @@ class AttendanceRepository:
 
             if len(result) >= limit:
                 break
-
-            # ----------------------------------------------------
-            # No more rows exist when the database returned fewer
-            # than the requested batch size.
-            # ----------------------------------------------------
 
             if len(rows) < batch_size:
                 break
@@ -1101,7 +1070,219 @@ class AttendanceRepository:
         )
 
     # ============================================================
-    # Admin Dashboard - Users Who Checked In On Business Day
+    # NEW Admin Dashboard - Total Clock In Sessions Today
+    # ============================================================
+
+    def count_clock_ins_on_business_day(
+        self,
+        *,
+        business_date: date,
+    ) -> int:
+        """
+        Count attendance SESSIONS whose Clock In belongs to the
+        supplied BUSINESS date.
+
+        This is intentionally NOT:
+
+            COUNT(DISTINCT user_id)
+
+        because one employee may have multiple valid Clock In /
+        Clock Out pairs in one day.
+
+        Example:
+
+            Employee A:
+                08:00 -> 10:00
+                10:30 -> 12:00
+                13:00 -> active
+
+        Contribution to:
+
+            Total Clock In = 3
+        """
+
+        start_at, end_at = (
+            _business_date_range_utc(
+                business_date
+            )
+        )
+
+        stmt = select(
+            func.count(
+                Attendance.id
+            )
+        ).where(
+            Attendance.check_in_at
+            >= start_at,
+            Attendance.check_in_at
+            < end_at,
+        )
+
+        return int(
+            self.db.scalar(
+                stmt
+            )
+            or 0
+        )
+
+    # ============================================================
+    # NEW Admin Dashboard - Total Clock Out Sessions Today
+    # ============================================================
+
+    def count_clock_outs_on_business_day(
+        self,
+        *,
+        business_date: date,
+    ) -> int:
+        """
+        Count successfully completed attendance SESSIONS whose
+        Clock Out belongs to the supplied BUSINESS date.
+
+        Required state:
+
+            status = checked_out
+            check_out_at IS NOT NULL
+            check_out_at belongs to business_date
+
+        The Clock In may belong to an earlier business date.
+
+        Example:
+
+            Clock In:
+                18 Aug 23:30 Sydney
+
+            Clock Out:
+                19 Aug 01:30 Sydney
+
+        This session contributes to:
+
+            18 Aug Total Clock In
+
+        and:
+
+            19 Aug Total Clock Out
+
+        because each KPI measures the actual action that occurred
+        during that business date.
+        """
+
+        start_at, end_at = (
+            _business_date_range_utc(
+                business_date
+            )
+        )
+
+        stmt = select(
+            func.count(
+                Attendance.id
+            )
+        ).where(
+            Attendance.status
+            == "checked_out",
+            Attendance.check_out_at.is_not(
+                None
+            ),
+            Attendance.check_out_at
+            >= start_at,
+            Attendance.check_out_at
+            < end_at,
+        )
+
+        return int(
+            self.db.scalar(
+                stmt
+            )
+            or 0
+        )
+
+    # ============================================================
+    # NEW Admin Dashboard - Today's Attendance Table
+    # ============================================================
+
+    def list_sessions_clocked_in_on_business_day(
+        self,
+        *,
+        business_date: date,
+    ) -> list[Attendance]:
+        """
+        Return ALL attendance sessions whose Clock In belongs to the
+        supplied BUSINESS date.
+
+        This powers the new:
+
+            Today's Attendance
+
+        dashboard table.
+
+        Unlike list_active_on_business_day(), this method returns both:
+
+            checked_in
+            checked_out
+
+        sessions.
+
+        Example rows:
+
+            John:
+                08:02 -> 17:16
+                checked_out
+
+            Mary:
+                08:10 -> NULL
+                checked_in
+
+            Peter:
+                09:05 -> 12:30
+                checked_out
+
+        The API layer will combine these Attendance records with User
+        information such as:
+
+            employee_no
+            username
+            full_name
+            department
+            position
+
+        and calculate duration_seconds using one authoritative
+        server_now snapshot.
+
+        Results are oldest Clock In first.
+        """
+
+        start_at, end_at = (
+            _business_date_range_utc(
+                business_date
+            )
+        )
+
+        stmt = (
+            select(
+                Attendance
+            )
+            .where(
+                Attendance.check_in_at
+                >= start_at,
+                Attendance.check_in_at
+                < end_at,
+            )
+            .order_by(
+                Attendance.check_in_at.asc(),
+                Attendance.id.asc(),
+            )
+        )
+
+        return list(
+            self.db.scalars(
+                stmt
+            )
+        )
+
+    # ============================================================
+    # Existing Admin Dashboard - Users Who Checked In
+    #
+    # Retained for backwards compatibility while the Admin Dashboard
+    # endpoint is being upgraded.
     # ============================================================
 
     def list_user_ids_checked_in_on_business_day(
@@ -1117,24 +1298,8 @@ class AttendanceRepository:
 
         This does NOT mean the employee is still currently Clocked In.
 
-        Example:
-
-            08:00 Clock In
-            12:00 Clock Out
-
-        The employee is still included because they successfully
-        Clocked In during that business day.
-
-        This is used for the dashboard KPI:
-
-            Clocked In Today
-
-        The admin dashboard can later intersect these IDs with active
-        employee accounts so Admin/Operator accounts are not counted
-        as employees if those roles ever use attendance.
-
-        The query runs as DISTINCT user_id in SQL. It does not load
-        complete Attendance rows.
+        This legacy helper is retained because other code may still
+        depend on distinct-user attendance calculations.
         """
 
         start_at, end_at = (
@@ -1175,14 +1340,14 @@ class AttendanceRepository:
         Count distinct users that recorded at least one Clock In
         during the supplied BUSINESS date.
 
-        This is a database COUNT(DISTINCT user_id), so the repository
-        does not need to read all attendance records into Python.
+        Retained for backwards compatibility.
 
-        This method is intentionally role-neutral.
+        The NEW Admin Dashboard does not use this for Total Clock In.
+        It uses:
 
-        For the final Admin Dashboard employee KPI, the API layer will
-        use the active employee population so only employee accounts
-        are included.
+            count_clock_ins_on_business_day()
+
+        because the new KPI is session-based.
         """
 
         start_at, end_at = (
@@ -1212,7 +1377,9 @@ class AttendanceRepository:
         )
 
     # ============================================================
-    # Admin Dashboard - Currently Active Attendance
+    # Existing Admin Dashboard - Currently Active Attendance
+    #
+    # Retained for backwards compatibility.
     # ============================================================
 
     def list_active_on_business_day(
@@ -1234,25 +1401,14 @@ class AttendanceRepository:
             Attendance.check_out_at IS NULL
             check_in_at belongs to business_date
 
-        This prevents:
+        This method is retained for backwards compatibility.
 
-        - completed sessions from appearing in the live dashboard,
-        - missing_clock_out sessions from appearing as active,
-        - historical sessions from appearing in today's live table.
+        The NEW Admin Dashboard Today's Attendance table instead uses:
 
-        Each employee has at most one ActiveAttendance pointer, so the
-        returned rows are suitable for the dashboard's live timer
-        table.
+            list_sessions_clocked_in_on_business_day()
 
-        The Flutter app can calculate:
-
-            current server snapshot
-            -
-            attendance.check_in_at
-
-        and then increase the displayed duration every second.
-
-        No attendance duration is written or modified here.
+        because that table must contain both active and completed
+        sessions.
         """
 
         start_at, end_at = (
@@ -1302,12 +1458,8 @@ class AttendanceRepository:
         Return the number of currently active attendance sessions for
         the supplied BUSINESS date.
 
-        ActiveAttendance is the source of truth.
-
-        This value is useful for the live-table header, while the
-        separate "Clocked In Today" KPI can represent employees who
-        recorded at least one Clock In today, including employees who
-        have already Clocked Out.
+        Retained for backwards compatibility with the previous Admin
+        Dashboard implementation.
         """
 
         start_at, end_at = (

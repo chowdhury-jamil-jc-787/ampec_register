@@ -4,7 +4,14 @@ from datetime import date, datetime, time, timedelta, timezone
 from typing import Annotated
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import (
+    APIRouter,
+    Depends,
+    HTTPException,
+    Query,
+    Request,
+)
+from sqlalchemy import select
 
 from app.api.deps import DBSession, PageLimit, require_roles
 from app.core.config import settings
@@ -12,10 +19,12 @@ from app.domain.enums import AttendanceStatus, GuestStatus, UserRole
 from app.models.user import User
 from app.repositories.attendance import AttendanceRepository
 from app.repositories.guests import GuestRepository
+from app.repositories.leave_requests import LeaveRequestRepository
 from app.repositories.users import UserRepository
 from app.schemas.admin import (
     AdminAttendanceClockOutRequest,
-    AdminDashboardActiveAttendance,
+    AdminDashboardAttendanceSession,
+    AdminDashboardLeaveToday,
     AdminDashboardResponse,
     UserCreateRequest,
     UserUpdateRequest,
@@ -23,6 +32,10 @@ from app.schemas.admin import (
 from app.schemas.attendance import AttendancePublic
 from app.schemas.common import CursorPage
 from app.schemas.guest import GuestPublic
+from app.schemas.leave_request import (
+    AdminLeaveCalendarItem,
+    AdminLeaveCalendarResponse,
+)
 from app.schemas.user import UserPublic
 from app.services.admin import (
     admin_clock_out_attendance,
@@ -46,6 +59,7 @@ router = APIRouter()
 # - manually Clock Out employees
 # - correct missing Clock Out attendance
 # - view the full administrator dashboard
+# - view the approved Leave Calendar
 AdminUser = Annotated[
     User,
     Depends(
@@ -106,13 +120,13 @@ def _dashboard_business_date(
     Example:
 
         UTC:
-            2026-08-13 14:30
+            2026-08-18 23:30
 
         Australia/Sydney:
-            2026-08-14 00:30
+            2026-08-19 09:30
 
         Dashboard business date:
-            2026-08-14
+            2026-08-19
     """
 
     if server_now.tzinfo is None:
@@ -194,7 +208,7 @@ def _dashboard_utc_aware(
     Convert a database datetime into timezone-aware UTC.
 
     Database values may be returned as timezone-naive UTC values.
-    The dashboard API must return timezone-aware datetimes.
+    Dashboard API datetimes must always contain timezone information.
     """
 
     if value.tzinfo is None:
@@ -211,7 +225,14 @@ def _dashboard_employee_name(
     user: User,
 ) -> str:
     """
-    Return a safe display name for the live attendance table.
+    Return a safe employee display name.
+
+    Priority:
+
+        full_name
+        username
+        employee_no
+        fallback ID
     """
 
     full_name = (
@@ -241,6 +262,104 @@ def _dashboard_employee_name(
     return f"Employee {user.id}"
 
 
+def _dashboard_attendance_status(
+    value: object,
+) -> str:
+    """
+    Return a plain attendance status string.
+
+    SQLAlchemy may return the database value directly as a string or
+    another enum-like value depending on model configuration.
+    """
+
+    enum_value = getattr(
+        value,
+        "value",
+        value,
+    )
+
+    return str(
+        enum_value
+    )
+
+
+def _dashboard_duration_seconds(
+    *,
+    check_in_at: datetime,
+    check_out_at: datetime | None,
+    status: str,
+    server_now: datetime,
+) -> int:
+    """
+    Calculate the duration shown by Today's Attendance.
+
+    Completed attendance
+    ------------------------------------------------------------
+
+        Clock In -> Clock Out
+
+    returns its final fixed duration.
+
+
+    Currently active attendance
+    ------------------------------------------------------------
+
+        status = checked_in
+        check_out_at = NULL
+
+    returns elapsed duration using the exact same server_now snapshot
+    as the rest of the dashboard response.
+
+
+    Missing Clock Out
+    ------------------------------------------------------------
+
+        status = missing_clock_out
+        check_out_at = NULL
+
+    returns 0.
+
+    Missing Clock Out must never become a continuously increasing
+    live timer.
+    """
+
+    check_in_utc = (
+        _dashboard_utc_aware(
+            check_in_at
+        )
+    )
+
+    if check_out_at is not None:
+        check_out_utc = (
+            _dashboard_utc_aware(
+                check_out_at
+            )
+        )
+
+        return max(
+            int(
+                (
+                    check_out_utc
+                    - check_in_utc
+                ).total_seconds()
+            ),
+            0,
+        )
+
+    if status == "checked_in":
+        return max(
+            int(
+                (
+                    server_now
+                    - check_in_utc
+                ).total_seconds()
+            ),
+            0,
+        )
+
+    return 0
+
+
 # ============================================================
 # Administrator Dashboard
 # ============================================================
@@ -255,64 +374,158 @@ def admin_dashboard(
     db: DBSession,
 ) -> AdminDashboardResponse:
     """
-    Return the administrator dashboard summary.
+    Return the new administrator dashboard.
 
     Admin only.
 
 
     ============================================================
-    KPI Definitions
+    KPI 1 - Total Clock In
     ============================================================
 
-    Total Employees
-    ------------------------------------------------------------
-
-    Active users where:
-
-        role = employee
-        is_active = true
-
-
-    Clocked In Today
-    ------------------------------------------------------------
-
-    Active employee accounts that recorded at least one Clock In
-    during the CURRENT configured business date.
-
-    An employee remains counted after Clock Out.
-
-    Multiple Clock In sessions during the same day count only once.
-
-
-    Not Clocked In Today
-    ------------------------------------------------------------
-
-    Active employee accounts that have not recorded any Clock In
-    during the current configured business date.
-
-    Formula:
-
-        total_employees - clocked_in_today
-
-
-    Guests Today
-    ------------------------------------------------------------
-
-    Guest visits whose actual check_in_at belongs to the current
+    Counts attendance SESSIONS that Clocked In during the current
     configured business date.
 
-    Guests who are only registered are not counted.
+    It does not count unique employees.
+
+    Example:
+
+        John:
+            08:00 Clock In
+            10:00 Clock Out
+
+            10:30 Clock In
+            12:00 Clock Out
+
+            13:00 Clock In
+
+        Total Clock In contribution = 3
 
 
-    Active Now
-    ------------------------------------------------------------
+    ============================================================
+    KPI 2 - Total Clock Out
+    ============================================================
 
-    Active employee attendance sessions for the current business date.
+    Counts attendance SESSIONS successfully Clocked Out during the
+    current configured business date.
 
-    ActiveAttendance is used as the source of truth.
+    The Clock In itself may have happened on an earlier business date.
 
-    These rows power the live Clocked In table in the mobile Admin
-    Dashboard.
+    Example:
+
+        Clock In:
+            18 Aug 23:00
+
+        Clock Out:
+            19 Aug 01:00
+
+        The Clock Out contributes to:
+
+            19 Aug Total Clock Out
+
+
+    ============================================================
+    KPI 3 - Guests Today
+    ============================================================
+
+    Counts guest visits whose actual check_in_at occurred during the
+    current configured business date.
+
+    Merely registered guests are not counted.
+
+
+    ============================================================
+    KPI 4 - Leave Today
+    ============================================================
+
+    Counts distinct employees whose APPROVED Leave includes the exact
+    current business date.
+
+    Source of truth:
+
+        leave_request_dates
+
+    Pending, rejected and cancelled requests are excluded.
+
+    This means a weekend between an approved Leave Request's
+    start_date and end_date does not accidentally count as Leave
+    Today.
+
+
+    ============================================================
+    Notification Bell
+    ============================================================
+
+    pending_leave_requests is the exact count of Leave Requests whose
+    current status is:
+
+        pending
+
+    Android behavior:
+
+        0:
+            show bell without badge
+
+        1:
+            show badge "1"
+
+        5:
+            show badge "5"
+
+    Tapping the bell should navigate directly to:
+
+        Leave Management
+            -> Pending
+
+
+    ============================================================
+    Today's Attendance
+    ============================================================
+
+    Returns every attendance session whose Clock In belongs to the
+    current business date.
+
+    It includes:
+
+        checked_in
+        checked_out
+        missing_clock_out
+
+    Completed session:
+
+        check_out_at != null
+        duration_seconds = fixed final duration
+
+    Active session:
+
+        status = checked_in
+        check_out_at = null
+        duration_seconds = live duration at server_now
+
+    Missing Clock Out:
+
+        status = missing_clock_out
+        check_out_at = null
+        duration_seconds = 0
+
+    Android may locally increase duration_seconds once per second only
+    when:
+
+        status = checked_in
+        check_out_at = null
+
+
+    ============================================================
+    Leave Today Users
+    ============================================================
+
+    Returns employee details for approved Leave matching the exact
+    current business date.
+
+    Used for:
+
+        Leave Today dashboard section
+        selected-date Leave Calendar list
 
 
     ============================================================
@@ -325,22 +538,13 @@ def admin_dashboard(
 
         Australia/Sydney
 
-    Device timezone is never used.
+    The device timezone is never authoritative.
 
-    server_now is captured once at the beginning of this request.
-
-    Each live attendance row receives:
-
-        elapsed_seconds
-
-    calculated from the SAME server_now snapshot.
-
-    Flutter may increase that value once per second until the next
-    dashboard refresh.
+    server_now is captured exactly once for the complete response.
     """
 
     # ------------------------------------------------------------
-    # One authoritative server snapshot for the entire response.
+    # One authoritative UTC snapshot for the complete dashboard.
     # ------------------------------------------------------------
 
     server_now = datetime.now(
@@ -359,57 +563,48 @@ def admin_dashboard(
         )
     )
 
-    user_repository = UserRepository(
-        db
+    attendance_repository = (
+        AttendanceRepository(
+            db
+        )
     )
 
-    attendance_repository = AttendanceRepository(
-        db
+    guest_repository = (
+        GuestRepository(
+            db
+        )
     )
 
-    guest_repository = GuestRepository(
-        db
-    )
-
-    # ============================================================
-    # KPI 1 - Total Employees
-    # ============================================================
-
-    total_employees = (
-        user_repository
-        .count_active_employees()
+    leave_repository = (
+        LeaveRequestRepository(
+            db
+        )
     )
 
     # ============================================================
-    # KPI 2 - Employees Who Clocked In Today
+    # KPI 1 - Total Clock In
     # ============================================================
 
-    checked_in_user_ids = (
+    total_clock_in_today = (
         attendance_repository
-        .list_user_ids_checked_in_on_business_day(
+        .count_clock_ins_on_business_day(
             business_date=business_date,
         )
     )
 
-    clocked_in_today = (
-        user_repository
-        .count_active_employees_by_ids(
-            user_ids=checked_in_user_ids,
+    # ============================================================
+    # KPI 2 - Total Clock Out
+    # ============================================================
+
+    total_clock_out_today = (
+        attendance_repository
+        .count_clock_outs_on_business_day(
+            business_date=business_date,
         )
     )
 
     # ============================================================
-    # KPI 3 - Employees Who Did Not Clock In Today
-    # ============================================================
-
-    not_clocked_in_today = max(
-        total_employees
-        - clocked_in_today,
-        0,
-    )
-
-    # ============================================================
-    # KPI 4 - Guests Today
+    # KPI 3 - Guests Today
     # ============================================================
 
     guests_today = (
@@ -421,56 +616,101 @@ def admin_dashboard(
     )
 
     # ============================================================
-    # Live Attendance
+    # KPI 4 - Approved Leave Today
     # ============================================================
 
-    active_attendance_rows = (
+    leave_today = (
+        leave_repository
+        .count_approved_users_on_date(
+            leave_date=business_date,
+        )
+    )
+
+    # ============================================================
+    # Notification Bell - Pending Leave Requests
+    # ============================================================
+
+    pending_leave_requests = (
+        leave_repository
+        .count_pending_for_admin()
+    )
+
+    # ============================================================
+    # Today's Attendance - All Sessions Clocked In Today
+    # ============================================================
+
+    attendance_rows = (
         attendance_repository
-        .list_active_on_business_day(
+        .list_sessions_clocked_in_on_business_day(
             business_date=business_date,
         )
     )
 
     # ------------------------------------------------------------
-    # Load only the active employee accounts required by the table.
+    # Load all user records required by today's attendance in one
+    # query.
     #
-    # This also protects the dashboard from accidentally displaying
-    # Admin/Operator attendance if those roles ever generate an
-    # attendance row.
+    # We deliberately do not use the old:
+    #
+    #     list_active_employees_by_ids()
+    #
+    # here.
+    #
+    # Today's Attendance represents stored attendance sessions.
+    # If an employee became inactive after attending, their valid
+    # historical attendance should still be visible.
     # ------------------------------------------------------------
 
-    active_user_ids = [
-        attendance.user_id
-        for attendance in active_attendance_rows
-    ]
-
-    active_employees = (
-        user_repository
-        .list_active_employees_by_ids(
-            user_ids=active_user_ids,
-        )
+    attendance_user_ids = sorted(
+        {
+            attendance.user_id
+            for attendance
+            in attendance_rows
+        }
     )
 
-    employee_by_id = {
-        employee.id: employee
-        for employee in active_employees
-    }
-
-    live_items: list[
-        AdminDashboardActiveAttendance
+    attendance_users: list[
+        User
     ] = []
 
-    for attendance in active_attendance_rows:
-        employee = employee_by_id.get(
-            attendance.user_id
+    if attendance_user_ids:
+        attendance_users = list(
+            db.scalars(
+                select(
+                    User
+                ).where(
+                    User.id.in_(
+                        attendance_user_ids
+                    )
+                )
+            ).all()
+        )
+
+    attendance_user_by_id = {
+        user.id: user
+        for user in attendance_users
+    }
+
+    today_attendance: list[
+        AdminDashboardAttendanceSession
+    ] = []
+
+    for attendance in attendance_rows:
+        user = (
+            attendance_user_by_id.get(
+                attendance.user_id
+            )
         )
 
         # --------------------------------------------------------
-        # Only ACTIVE employee-role accounts belong in the Admin
-        # Dashboard live employee table.
+        # Every valid attendance session should normally point to a
+        # valid user because the FK is RESTRICT.
+        #
+        # This defensive guard prevents a malformed legacy row from
+        # breaking the entire dashboard.
         # --------------------------------------------------------
 
-        if employee is None:
+        if user is None:
             continue
 
         if attendance.check_in_at is None:
@@ -482,56 +722,497 @@ def admin_dashboard(
             )
         )
 
-        elapsed_seconds = max(
-            int(
-                (
-                    server_now
-                    - check_in_at
-                ).total_seconds()
-            ),
-            0,
+        check_out_at = (
+            _dashboard_utc_aware(
+                attendance.check_out_at
+            )
+            if attendance.check_out_at
+            is not None
+            else None
         )
 
-        live_items.append(
-            AdminDashboardActiveAttendance(
-                attendance_id=attendance.id,
-                user_id=employee.id,
-                employee_no=employee.employee_no,
-                username=employee.username,
+        status = (
+            _dashboard_attendance_status(
+                attendance.status
+            )
+        )
+
+        duration_seconds = (
+            _dashboard_duration_seconds(
+                check_in_at=check_in_at,
+                check_out_at=check_out_at,
+                status=status,
+                server_now=server_now,
+            )
+        )
+
+        today_attendance.append(
+            AdminDashboardAttendanceSession(
+                attendance_id=(
+                    attendance.id
+                ),
+                user_id=user.id,
+                employee_no=(
+                    user.employee_no
+                ),
+                username=user.username,
                 full_name=(
                     _dashboard_employee_name(
-                        employee
+                        user
                     )
                 ),
+                department=(
+                    user.department
+                ),
+                position=(
+                    user.position
+                ),
                 check_in_at=check_in_at,
-                elapsed_seconds=elapsed_seconds,
+                check_out_at=check_out_at,
+                status=status,
+                duration_seconds=(
+                    duration_seconds
+                ),
             )
         )
 
     # ------------------------------------------------------------
-    # Keep the live table deterministic.
+    # Oldest Clock In first.
     #
-    # Longest-running current session first.
+    # This produces a natural attendance table:
+    #
+    #     08:02
+    #     08:10
+    #     09:05
+    #     ...
     # ------------------------------------------------------------
 
-    live_items.sort(
+    today_attendance.sort(
         key=lambda item: (
             item.check_in_at,
             item.attendance_id,
         )
     )
 
+    # ============================================================
+    # Approved Leave Today - Employee Rows
+    # ============================================================
+
+    approved_leave_rows = (
+        leave_repository
+        .list_approved_on_date(
+            leave_date=business_date,
+        )
+    )
+
+    leave_today_users: list[
+        AdminDashboardLeaveToday
+    ] = []
+
+    # ------------------------------------------------------------
+    # Conflict validation should already guarantee that one employee
+    # cannot have two approved Leave Requests for the same date.
+    #
+    # Keep this set as defensive protection for legacy/manual data.
+    # ------------------------------------------------------------
+
+    leave_user_ids_seen: set[
+        int
+    ] = set()
+
+    for leave_request in approved_leave_rows:
+        if (
+            leave_request.user_id
+            in leave_user_ids_seen
+        ):
+            continue
+
+        applicant = (
+            leave_request.applicant
+        )
+
+        if applicant is None:
+            continue
+
+        leave_user_ids_seen.add(
+            leave_request.user_id
+        )
+
+        leave_today_users.append(
+            AdminDashboardLeaveToday(
+                leave_request_id=(
+                    leave_request.id
+                ),
+                user_id=applicant.id,
+                employee_no=(
+                    applicant.employee_no
+                ),
+                username=(
+                    applicant.username
+                ),
+                full_name=(
+                    _dashboard_employee_name(
+                        applicant
+                    )
+                ),
+                department=(
+                    applicant.department
+                ),
+                position=(
+                    applicant.position
+                ),
+                leave_type=(
+                    leave_request.leave_type
+                ),
+                other_leave_type=(
+                    leave_request.other_leave_type
+                ),
+                start_date=(
+                    leave_request.start_date
+                ),
+                end_date=(
+                    leave_request.end_date
+                ),
+                total_days=(
+                    leave_request.total_days
+                ),
+            )
+        )
+
+    leave_today_users.sort(
+        key=lambda item: (
+            item.full_name.lower(),
+            item.employee_no.lower(),
+            item.leave_request_id,
+        )
+    )
+
+    # ============================================================
+    # Final Dashboard Response
+    # ============================================================
+
     return AdminDashboardResponse(
         business_date=business_date,
         server_now=server_now,
-        total_employees=total_employees,
-        clocked_in_today=clocked_in_today,
-        not_clocked_in_today=not_clocked_in_today,
-        guests_today=guests_today,
-        active_now=len(
-            live_items
+        total_clock_in_today=(
+            total_clock_in_today
         ),
-        active_attendance=live_items,
+        total_clock_out_today=(
+            total_clock_out_today
+        ),
+        guests_today=guests_today,
+        leave_today=leave_today,
+        pending_leave_requests=(
+            pending_leave_requests
+        ),
+        today_attendance=(
+            today_attendance
+        ),
+        leave_today_users=(
+            leave_today_users
+        ),
+    )
+
+
+# ============================================================
+# Administrator Leave Calendar
+# ============================================================
+
+
+@router.get(
+    "/leave-calendar",
+    response_model=AdminLeaveCalendarResponse,
+)
+def admin_leave_calendar(
+    _: AdminUser,
+    db: DBSession,
+    start_date: Annotated[
+        date,
+        Query(
+            description=(
+                "Inclusive first date of the Leave Calendar range. "
+                "Example: 2026-08-01"
+            ),
+        ),
+    ],
+    end_date: Annotated[
+        date,
+        Query(
+            description=(
+                "Inclusive final date of the Leave Calendar range. "
+                "Example: 2026-08-31"
+            ),
+        ),
+    ],
+) -> AdminLeaveCalendarResponse:
+    """
+    Return approved Leave records for the administrator calendar.
+
+    Admin only.
+
+    Example:
+
+        GET /api/v1/admin/leave-calendar
+            ?start_date=2026-08-01
+            &end_date=2026-08-31
+
+
+    ============================================================
+    Calendar Source Of Truth
+    ============================================================
+
+    The calendar uses:
+
+        leave_request_dates
+
+    instead of simply checking:
+
+        LeaveRequest.start_date <= date
+        LeaveRequest.end_date >= date
+
+    This is required because Leave Management removes Saturday and
+    Sunday before storing approved working Leave dates.
+
+    Example:
+
+        Request:
+
+            Friday 21 Aug 2026
+            Monday 24 Aug 2026
+
+        Request boundaries:
+
+            start_date = 2026-08-21
+            end_date   = 2026-08-24
+
+        Actual stored Leave dates:
+
+            2026-08-21
+            2026-08-24
+
+    Therefore:
+
+        21 Aug -> Leave indicator
+        22 Aug -> no Leave
+        23 Aug -> no Leave
+        24 Aug -> Leave indicator
+
+
+    ============================================================
+    Approval Rule
+    ============================================================
+
+    Only:
+
+        approved
+
+    Leave Requests are returned.
+
+    These statuses are excluded:
+
+        pending
+        rejected
+        cancelled
+
+    Pending requests are shown through Leave Management and the
+    dashboard notification badge, but they do not represent official
+    Leave Calendar entries.
+
+
+    ============================================================
+    Date Range
+    ============================================================
+
+    start_date and end_date are inclusive.
+
+    The API allows a maximum of 366 calendar days in one request.
+
+    This is more than enough for:
+
+        monthly calendar
+        multi-month calendar
+        yearly Leave view
+
+    while preventing an accidentally unbounded query.
+
+
+    ============================================================
+    Android Usage
+    ============================================================
+
+    When Android opens August 2026:
+
+        GET /api/v1/admin/leave-calendar
+            ?start_date=2026-08-01
+            &end_date=2026-08-31
+
+    Android receives all approved Leave entries for August.
+
+    It can:
+
+        1. Group items by leave_date.
+        2. Show a dot on dates containing approved Leave.
+        3. Automatically select today's date.
+        4. Display the matching employees below the calendar.
+        5. Change the employee list locally when another date is
+           selected.
+
+    Android does not need another API request for each individual
+    calendar-day tap.
+    """
+
+    # ============================================================
+    # Validation - Date Order
+    # ============================================================
+
+    if end_date < start_date:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "end_date must be greater than "
+                "or equal to start_date"
+            ),
+        )
+
+    # ============================================================
+    # Validation - Maximum Range
+    # ============================================================
+
+    range_days = (
+        end_date
+        - start_date
+    ).days + 1
+
+    if range_days > 366:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "Leave calendar range cannot "
+                "exceed 366 days"
+            ),
+        )
+
+    # ============================================================
+    # Approved Leave Calendar Query
+    # ============================================================
+
+    leave_repository = (
+        LeaveRequestRepository(
+            db
+        )
+    )
+
+    calendar_rows = (
+        leave_repository
+        .list_approved_dates_between(
+            start_date=start_date,
+            end_date=end_date,
+        )
+    )
+
+    # ============================================================
+    # Calendar Response
+    # ============================================================
+
+    calendar_items: list[
+        AdminLeaveCalendarItem
+    ] = []
+
+    for (
+        leave_request,
+        leave_request_date,
+    ) in calendar_rows:
+        applicant = (
+            leave_request.applicant
+        )
+
+        # --------------------------------------------------------
+        # Leave Requests should always have an applicant because
+        # user_id uses a foreign key.
+        #
+        # This defensive guard prevents malformed legacy data from
+        # breaking the entire calendar response.
+        # --------------------------------------------------------
+
+        if applicant is None:
+            continue
+
+        calendar_items.append(
+            AdminLeaveCalendarItem(
+                leave_date=(
+                    leave_request_date.leave_date
+                ),
+                leave_request_id=(
+                    leave_request.id
+                ),
+                user_id=(
+                    applicant.id
+                ),
+                employee_no=(
+                    applicant.employee_no
+                ),
+                username=(
+                    applicant.username
+                ),
+                full_name=(
+                    _dashboard_employee_name(
+                        applicant
+                    )
+                ),
+                department=(
+                    applicant.department
+                ),
+                position=(
+                    applicant.position
+                ),
+                leave_type=(
+                    leave_request.leave_type
+                ),
+                other_leave_type=(
+                    leave_request.other_leave_type
+                ),
+                start_date=(
+                    leave_request.start_date
+                ),
+                end_date=(
+                    leave_request.end_date
+                ),
+                total_days=(
+                    leave_request.total_days
+                ),
+            )
+        )
+
+    # ------------------------------------------------------------
+    # Repository already orders by:
+    #
+    # leave_date
+    # user_id
+    # leave_request_id
+    #
+    # Keep an explicit response-level sort so the API remains
+    # deterministic even if repository internals change later.
+    # ------------------------------------------------------------
+
+    calendar_items.sort(
+        key=lambda item: (
+            item.leave_date,
+            item.full_name.lower(),
+            item.employee_no.lower(),
+            item.leave_request_id,
+        )
+    )
+
+    return AdminLeaveCalendarResponse(
+        start_date=(
+            start_date
+        ),
+        end_date=(
+            end_date
+        ),
+        items=(
+            calendar_items
+        ),
     )
 
 
@@ -922,7 +1603,7 @@ def list_guests(
     ] = None,
 ) -> CursorPage[GuestPublic]:
     """
-    List guest visits using cursor-based paginationc.
+    List guest visits using cursor-based pagination.
 
     Accessible by:
     - Admin

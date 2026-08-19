@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import date
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.domain.leave_enums import LeaveRequestStatus
@@ -306,7 +306,9 @@ class LeaveRequestRepository:
             )
         )
 
-        rows: list[LeaveRequestDate] = []
+        rows: list[
+            LeaveRequestDate
+        ] = []
 
         for leave_date in unique_dates:
             row = LeaveRequestDate(
@@ -534,19 +536,20 @@ class LeaveRequestRepository:
         status: str | None = None,
     ) -> int:
         """
-        Count Leave Requests for administrator dashboard or Leave
-        Management indicators.
+        Count Leave Requests efficiently using SQL COUNT.
 
-        Example:
+        Optional status examples:
 
-            status = pending
-
-        can be used to show the number of requests waiting for
-        approval.
+            pending
+            approved
+            rejected
+            cancelled
         """
 
         stmt = select(
-            LeaveRequest.id
+            func.count(
+                LeaveRequest.id
+            )
         )
 
         if status:
@@ -555,8 +558,269 @@ class LeaveRequestRepository:
                 == status
             )
 
-        return len(
+        return int(
+            self.db.scalar(
+                stmt
+            )
+            or 0
+        )
+
+    # ============================================================
+    # NEW Admin Dashboard - Pending Leave Notification Count
+    # ============================================================
+
+    def count_pending_for_admin(
+        self,
+    ) -> int:
+        """
+        Return the exact number of Leave Requests waiting for
+        administrator review.
+
+        Used by the Admin Dashboard notification bell.
+
+        Android behavior:
+
+            count = 0
+                no badge
+
+            count = 1
+                badge "1"
+
+            count = 5
+                badge "5"
+        """
+
+        stmt = select(
+            func.count(
+                LeaveRequest.id
+            )
+        ).where(
+            LeaveRequest.status
+            == LeaveRequestStatus.PENDING.value
+        )
+
+        return int(
+            self.db.scalar(
+                stmt
+            )
+            or 0
+        )
+
+    # ============================================================
+    # NEW Admin Dashboard - Approved Leave Today Count
+    # ============================================================
+
+    def count_approved_users_on_date(
+        self,
+        *,
+        leave_date: date,
+    ) -> int:
+        """
+        Count employees with APPROVED Leave on one exact working date.
+
+        Source of truth:
+
+            leave_request_dates.leave_date
+
+        This is important because weekends are deliberately removed
+        when Leave Requests are created.
+
+        Example:
+
+            Request boundaries:
+                Friday 21 Aug -> Monday 24 Aug
+
+            Stored leave_request_dates:
+                21 Aug
+                24 Aug
+
+        Saturday/Sunday must NOT appear as official leave days.
+
+        Only:
+
+            status = approved
+
+        contributes to Leave Today.
+
+        Pending, rejected and cancelled Leave Requests are excluded.
+
+        COUNT(DISTINCT user_id) provides employee-based Leave Today,
+        not Leave Request row count.
+        """
+
+        stmt = (
+            select(
+                func.count(
+                    func.distinct(
+                        LeaveRequest.user_id
+                    )
+                )
+            )
+            .join(
+                LeaveRequestDate,
+                LeaveRequestDate.leave_request_id
+                == LeaveRequest.id,
+            )
+            .where(
+                LeaveRequest.status
+                == LeaveRequestStatus.APPROVED.value,
+                LeaveRequestDate.leave_date
+                == leave_date,
+            )
+        )
+
+        return int(
+            self.db.scalar(
+                stmt
+            )
+            or 0
+        )
+
+    # ============================================================
+    # NEW Admin Dashboard - Approved Leave Today Rows
+    # ============================================================
+
+    def list_approved_on_date(
+        self,
+        *,
+        leave_date: date,
+    ) -> list[LeaveRequest]:
+        """
+        Return approved Leave Requests containing the exact supplied
+        working date.
+
+        Used by:
+
+            Admin Dashboard
+                Leave Today
+                leave_today_users
+
+        Only approved requests are returned.
+
+        The query uses leave_request_dates rather than checking:
+
+            start_date <= date <= end_date
+
+        because weekend dates may exist inside those boundaries but
+        are intentionally not valid Leave days.
+        """
+
+        stmt = (
+            select(
+                LeaveRequest
+            )
+            .join(
+                LeaveRequestDate,
+                LeaveRequestDate.leave_request_id
+                == LeaveRequest.id,
+            )
+            .where(
+                LeaveRequest.status
+                == LeaveRequestStatus.APPROVED.value,
+                LeaveRequestDate.leave_date
+                == leave_date,
+            )
+            .order_by(
+                LeaveRequest.user_id.asc(),
+                LeaveRequest.id.asc(),
+            )
+        )
+
+        return list(
             self.db.scalars(
                 stmt
-            ).all()
+            )
         )
+
+    # ============================================================
+    # NEW Admin Leave Calendar - Approved Leave Date Range
+    # ============================================================
+
+    def list_approved_dates_between(
+        self,
+        *,
+        start_date: date,
+        end_date: date,
+    ) -> list[
+        tuple[
+            LeaveRequest,
+            LeaveRequestDate,
+        ]
+    ]:
+        """
+        Return approved Leave Request + individual Leave Date rows
+        inside an inclusive calendar range.
+
+        This powers the Microsoft/Outlook-style monthly Leave
+        Calendar.
+
+        Example request:
+
+            start_date = 2026-08-01
+            end_date   = 2026-08-31
+
+        Only approved Leave is returned.
+
+        Pending:
+            excluded
+
+        Rejected:
+            excluded
+
+        Cancelled:
+            excluded
+
+        Weekends do not need special filtering here because weekend
+        dates were already removed before leave_request_dates were
+        created.
+
+        Result ordering:
+
+            leave date ascending
+            employee/user ascending
+            Leave Request ID ascending
+        """
+
+        if end_date < start_date:
+            return []
+
+        stmt = (
+            select(
+                LeaveRequest,
+                LeaveRequestDate,
+            )
+            .join(
+                LeaveRequestDate,
+                LeaveRequestDate.leave_request_id
+                == LeaveRequest.id,
+            )
+            .where(
+                LeaveRequest.status
+                == LeaveRequestStatus.APPROVED.value,
+                LeaveRequestDate.leave_date
+                >= start_date,
+                LeaveRequestDate.leave_date
+                <= end_date,
+            )
+            .order_by(
+                LeaveRequestDate.leave_date.asc(),
+                LeaveRequest.user_id.asc(),
+                LeaveRequest.id.asc(),
+                LeaveRequestDate.id.asc(),
+            )
+        )
+
+        rows = self.db.execute(
+            stmt
+        ).all()
+
+        return [
+            (
+                leave_request,
+                leave_request_date,
+            )
+            for (
+                leave_request,
+                leave_request_date,
+            ) in rows
+        ]

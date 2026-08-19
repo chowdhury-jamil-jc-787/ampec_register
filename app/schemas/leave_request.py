@@ -347,3 +347,157 @@ class LeaveCertificateUploadResponse(APIModel):
     certificate_status: LeaveCertificateStatus
 
     attachment: LeaveAttachmentPublic
+
+
+# ============================================================
+# Admin Leave Calendar - Item
+# ============================================================
+
+
+class AdminLeaveCalendarItem(APIModel):
+    """
+    One APPROVED employee Leave entry for one exact calendar date.
+
+    Important:
+
+    leave_date is an actual row from:
+
+        leave_request_dates
+
+    It is NOT generated from:
+
+        start_date <= selected_date <= end_date
+
+    This is important because Leave Management removes Saturday and
+    Sunday before storing working Leave dates.
+
+    Example:
+
+        Leave Request:
+
+            Friday 21 Aug 2026
+            to
+            Monday 24 Aug 2026
+
+        Stored working Leave dates:
+
+            21 Aug
+            24 Aug
+
+        The calendar therefore receives two items:
+
+            leave_date = 2026-08-21
+            leave_date = 2026-08-24
+
+        Saturday and Sunday do not receive calendar Leave indicators.
+
+    Only APPROVED Leave Requests are included by the calendar endpoint.
+
+    Pending, rejected and cancelled Leave Requests must never appear
+    as official Leave calendar entries.
+    """
+
+    leave_date: date
+
+    leave_request_id: int = Field(
+        ge=1,
+    )
+
+    user_id: int = Field(
+        ge=1,
+    )
+
+    employee_no: str = Field(
+        min_length=1,
+        max_length=50,
+    )
+
+    username: str = Field(
+        min_length=1,
+        max_length=100,
+    )
+
+    full_name: str = Field(
+        min_length=1,
+        max_length=200,
+    )
+
+    department: str | None = Field(
+        default=None,
+        max_length=100,
+    )
+
+    position: str | None = Field(
+        default=None,
+        max_length=150,
+    )
+
+    leave_type: LeaveType
+
+    other_leave_type: str | None = Field(
+        default=None,
+        max_length=150,
+    )
+
+    start_date: date
+
+    end_date: date
+
+    total_days: int = Field(
+        ge=1,
+    )
+
+
+# ============================================================
+# Admin Leave Calendar - Response
+# ============================================================
+
+
+class AdminLeaveCalendarResponse(APIModel):
+    """
+    Approved Leave calendar data for an inclusive date range.
+
+    Intended endpoint:
+
+        GET /api/v1/admin/leave-calendar
+
+    Query example:
+
+        ?start_date=2026-08-01
+        &end_date=2026-08-31
+
+    Typical use:
+
+        Android opens August 2026
+            ↓
+        Requests 1 Aug -> 31 Aug
+            ↓
+        Backend returns approved Leave date rows
+            ↓
+        Android puts a small indicator/dot on dates that have items
+            ↓
+        Admin taps 19 Aug
+            ↓
+        Android filters items where:
+            leave_date == 2026-08-19
+            ↓
+        Shows:
+            employee
+            leave type
+            total days
+
+    No additional API call is required every time the administrator
+    taps a date inside the already-loaded month.
+
+    Only approved Leave is returned.
+    """
+
+    start_date: date
+
+    end_date: date
+
+    items: list[
+        AdminLeaveCalendarItem
+    ] = Field(
+        default_factory=list,
+    )
