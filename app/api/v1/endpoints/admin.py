@@ -10,6 +10,8 @@ from fastapi import (
     HTTPException,
     Query,
     Request,
+    Response,
+    status,
 )
 from sqlalchemy import select
 
@@ -31,7 +33,10 @@ from app.schemas.admin import (
 )
 from app.schemas.attendance import AttendancePublic
 from app.schemas.common import CursorPage
-from app.schemas.guest import GuestPublic
+from app.schemas.guest import (
+    AdminGuestUpdateRequest,
+    GuestPublic,
+)
 from app.schemas.leave_request import (
     AdminLeaveCalendarItem,
     AdminLeaveCalendarResponse,
@@ -43,6 +48,10 @@ from app.services.admin import (
     update_user,
 )
 from app.services.audit import audit_context_from_request
+from app.services.guests import (
+    delete_admin_guest,
+    update_admin_guest,
+)
 from app.utils.pagination import decode_cursor, encode_cursor
 
 
@@ -60,6 +69,8 @@ router = APIRouter()
 # - correct missing Clock Out attendance
 # - view the full administrator dashboard
 # - view the approved Leave Calendar
+# - edit guest records
+# - delete guest records
 AdminUser = Annotated[
     User,
     Depends(
@@ -731,7 +742,7 @@ def admin_dashboard(
             else None
         )
 
-        status = (
+        status_value = (
             _dashboard_attendance_status(
                 attendance.status
             )
@@ -741,7 +752,7 @@ def admin_dashboard(
             _dashboard_duration_seconds(
                 check_in_at=check_in_at,
                 check_out_at=check_out_at,
-                status=status,
+                status=status_value,
                 server_now=server_now,
             )
         )
@@ -769,7 +780,7 @@ def admin_dashboard(
                 ),
                 check_in_at=check_in_at,
                 check_out_at=check_out_at,
-                status=status,
+                status=status_value,
                 duration_seconds=(
                     duration_seconds
                 ),
@@ -778,13 +789,6 @@ def admin_dashboard(
 
     # ------------------------------------------------------------
     # Oldest Clock In first.
-    #
-    # This produces a natural attendance table:
-    #
-    #     08:02
-    #     08:10
-    #     09:05
-    #     ...
     # ------------------------------------------------------------
 
     today_attendance.sort(
@@ -808,13 +812,6 @@ def admin_dashboard(
     leave_today_users: list[
         AdminDashboardLeaveToday
     ] = []
-
-    # ------------------------------------------------------------
-    # Conflict validation should already guarantee that one employee
-    # cannot have two approved Leave Requests for the same date.
-    #
-    # Keep this set as defensive protection for legacy/manual data.
-    # ------------------------------------------------------------
 
     leave_user_ids_seen: set[
         int
@@ -1126,14 +1123,6 @@ def admin_leave_calendar(
             leave_request.applicant
         )
 
-        # --------------------------------------------------------
-        # Leave Requests should always have an applicant because
-        # user_id uses a foreign key.
-        #
-        # This defensive guard prevents malformed legacy data from
-        # breaking the entire calendar response.
-        # --------------------------------------------------------
-
         if applicant is None:
             continue
 
@@ -1182,17 +1171,6 @@ def admin_leave_calendar(
                 ),
             )
         )
-
-    # ------------------------------------------------------------
-    # Repository already orders by:
-    #
-    # leave_date
-    # user_id
-    # leave_request_id
-    #
-    # Keep an explicit response-level sort so the API remains
-    # deterministic even if repository internals change later.
-    # ------------------------------------------------------------
 
     calendar_items.sort(
         key=lambda item: (
@@ -1608,6 +1586,16 @@ def list_guests(
     Accessible by:
     - Admin
     - Operator
+
+    Existing behavior remains unchanged.
+
+    Query parameters:
+
+        limit
+        cursor
+        status
+
+    Supported status values follow the existing GuestStatus enum.
     """
 
     rows = GuestRepository(
@@ -1644,4 +1632,287 @@ def list_guests(
         ),
         has_more=has_more,
         limit=limit,
+    )
+
+
+# ============================================================
+# Guest Management - Administrator Edit
+# ============================================================
+
+
+@router.patch(
+    "/guests/{guest_id}",
+    response_model=GuestPublic,
+    responses={
+        401: {
+            "description": (
+                "Authentication required."
+            ),
+        },
+        403: {
+            "description": (
+                "Administrator permission required."
+            ),
+        },
+        404: {
+            "description": (
+                "Guest was not found."
+            ),
+        },
+        409: {
+            "description": (
+                "Guest update conflict."
+            ),
+        },
+        422: {
+            "description": (
+                "Invalid guest update request."
+            ),
+        },
+    },
+)
+def update_admin_guest_endpoint(
+    guest_id: int,
+    payload: AdminGuestUpdateRequest,
+    request: Request,
+    actor: AdminUser,
+    db: DBSession,
+) -> GuestPublic:
+    """
+    Partially update an existing guest visit.
+
+    Admin only.
+
+
+    ============================================================
+    Endpoint
+    ============================================================
+
+        PATCH /api/v1/admin/guests/{guest_id}
+
+
+    ============================================================
+    Editable Fields
+    ============================================================
+
+    The PATCH request may contain any combination of:
+
+        full_name
+        company_name
+        reason
+        host_name
+
+    Example:
+
+        {
+            "full_name": "Jamil Chowdhury",
+            "company_name": "Ampec Technologies",
+            "reason": "Business Meeting",
+            "host_name": "Fayezur Rahman"
+        }
+
+
+    ============================================================
+    Partial Update
+    ============================================================
+
+    The frontend does not need to send every field.
+
+    Example:
+
+        {
+            "full_name": "Updated Guest Name"
+        }
+
+    changes only full_name.
+
+    Existing values for:
+
+        company_name
+        reason
+        host_name
+
+    remain unchanged.
+
+
+    ============================================================
+    Clear Host Name
+    ============================================================
+
+    host_name is nullable.
+
+    Admin may explicitly clear it:
+
+        {
+            "host_name": null
+        }
+
+
+    ============================================================
+    System-Controlled Fields
+    ============================================================
+
+    This endpoint intentionally does NOT accept:
+
+        status
+
+        check_in_at
+        check_out_at
+
+        check_in_latitude
+        check_in_longitude
+        check_in_accuracy
+        check_in_distance
+
+        check_out_latitude
+        check_out_longitude
+        check_out_accuracy
+        check_out_distance
+
+        token_jti
+        created_at
+
+    Guest state and attendance/GPS information remain controlled by
+    the existing guest registration/check-in/check-out lifecycle.
+
+    This prevents invalid states such as:
+
+        status = checked_out
+        check_out_at = null
+
+
+    ============================================================
+    Response
+    ============================================================
+
+    Returns the complete updated GuestPublic object using the same
+    field structure as:
+
+        GET /api/v1/admin/guests
+    """
+
+    guest = update_admin_guest(
+        db,
+        guest_id=guest_id,
+        payload=payload,
+        actor=actor,
+        context=audit_context_from_request(
+            request
+        ),
+    )
+
+    return GuestPublic.model_validate(
+        guest
+    )
+
+
+# ============================================================
+# Guest Management - Administrator Delete
+# ============================================================
+
+
+@router.delete(
+    "/guests/{guest_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    responses={
+        401: {
+            "description": (
+                "Authentication required."
+            ),
+        },
+        403: {
+            "description": (
+                "Administrator permission required."
+            ),
+        },
+        404: {
+            "description": (
+                "Guest was not found."
+            ),
+        },
+        409: {
+            "description": (
+                "Guest cannot be deleted because "
+                "related data prevents deletion."
+            ),
+        },
+    },
+)
+def delete_admin_guest_endpoint(
+    guest_id: int,
+    request: Request,
+    actor: AdminUser,
+    db: DBSession,
+) -> Response:
+    """
+    Permanently delete one guest visit.
+
+    Admin only.
+
+
+    ============================================================
+    Endpoint
+    ============================================================
+
+        DELETE /api/v1/admin/guests/{guest_id}
+
+
+    ============================================================
+    Success
+    ============================================================
+
+        HTTP 204 No Content
+
+
+    ============================================================
+    Effect
+    ============================================================
+
+    The exact requested guest record is removed.
+
+    After successful deletion:
+
+        GET /api/v1/admin/guests
+
+    will no longer include the guest.
+
+    Existing:
+
+        limit
+        cursor
+        status
+
+    pagination/filtering behavior remains unchanged.
+
+
+    ============================================================
+    Safety
+    ============================================================
+
+    The service:
+
+        1. Locks and verifies the guest row.
+        2. Returns 404 when the guest does not exist.
+        3. Creates an administrator audit event.
+        4. Deletes the exact guest.
+        5. Commits as one transaction.
+        6. Rolls back on failure.
+
+    Database/internal exception information is not exposed to the
+    client.
+    """
+
+    delete_admin_guest(
+        db,
+        guest_id=guest_id,
+        actor=actor,
+        context=audit_context_from_request(
+            request
+        ),
+    )
+
+    return Response(
+        status_code=(
+            status.HTTP_204_NO_CONTENT
+        )
     )

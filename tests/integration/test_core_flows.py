@@ -67,9 +67,28 @@ Shift Management flow
 - Approved Sick Leave -> S/L
 - Pending Leave does not override Shift
 - Role-independent roster membership through Shift Assignment
+
+Admin Guest Management flow
+---------------------------
+- Admin can edit guest name
+- Admin can edit company/reason/host
+- Partial PATCH preserves unchanged fields
+- PATCH trims editable text fields
+- Invalid guest update returns 422
+- Unknown guest update returns 404
+- Employee cannot edit/delete guest
+- Unauthenticated user cannot edit/delete guest
+- Admin can delete guest
+- Deleted guest disappears from Admin Guest listing
+- Unknown guest delete returns 404
+- Existing guest registration/check-in/check-out remains working
+- Existing Admin Guest status filtering remains working
+- Existing Admin Guest cursor pagination remains working
+- Guest status remains system controlled
 """
 
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 from fastapi.testclient import TestClient
@@ -3400,3 +3419,1069 @@ def test_shift_management_flow() -> None:
         == "cancelled"
     )
 
+
+def test_admin_guest_edit_delete_flow() -> None:
+    # ============================================================
+    # Database Setup
+    # ============================================================
+
+    Base.metadata.create_all(
+        engine
+    )
+
+    # ------------------------------------------------------------
+    # Use unique users/guest data on every run so the test remains
+    # safe when the local integration database is persistent.
+    # ------------------------------------------------------------
+
+    unique_suffix = (
+        datetime.now(UTC)
+        .strftime("%Y%m%d%H%M%S%f")
+    )
+
+    admin_username = (
+        f"guest-admin-{unique_suffix}"
+    )
+
+    employee_username = (
+        f"guest-employee-{unique_suffix}"
+    )
+
+    admin_password = (
+        "Guest-integration-admin-123"
+    )
+
+    employee_password = (
+        "Guest-integration-employee-123"
+    )
+
+    with SessionLocal() as db:
+        db.add(
+            User(
+                employee_no=(
+                    f"GUEST-ADMIN-{unique_suffix}"
+                ),
+                username=admin_username,
+                full_name=(
+                    "Guest Management Admin"
+                ),
+                department="Management",
+                position="Administrator",
+                access_page="admin",
+                password_hash=hash_password(
+                    admin_password
+                ),
+                role="admin",
+                is_active=True,
+            )
+        )
+
+        db.add(
+            User(
+                employee_no=(
+                    f"GUEST-E-{unique_suffix}"
+                ),
+                username=employee_username,
+                full_name=(
+                    "Guest Management Employee"
+                ),
+                department="Production",
+                position="Operator",
+                access_page="employee",
+                password_hash=hash_password(
+                    employee_password
+                ),
+                role="employee",
+                is_active=True,
+            )
+        )
+
+        db.commit()
+
+    client = TestClient(
+        app
+    )
+
+    # ============================================================
+    # Admin Login
+    # ============================================================
+
+    admin_login = client.post(
+        "/api/v1/auth/login",
+        json={
+            "username": admin_username,
+            "password": admin_password,
+        },
+    )
+
+    assert (
+        admin_login.status_code
+        == 200
+    )
+
+    admin_headers = {
+        "Authorization": (
+            f"Bearer "
+            f"{admin_login.json()['access_token']}"
+        )
+    }
+
+    # ============================================================
+    # Employee Login
+    # ============================================================
+
+    employee_login = client.post(
+        "/api/v1/auth/login",
+        json={
+            "username": employee_username,
+            "password": employee_password,
+        },
+    )
+
+    assert (
+        employee_login.status_code
+        == 200
+    )
+
+    employee_headers = {
+        "Authorization": (
+            f"Bearer "
+            f"{employee_login.json()['access_token']}"
+        )
+    }
+
+    location = {
+        "latitude": 0,
+        "longitude": 0,
+        "accuracy": 5,
+    }
+
+    # ============================================================
+    # Register Guest 1
+    #
+    # This guest will complete the normal guest lifecycle and then
+    # be edited by Admin. This proves Admin Edit does not break
+    # registration/check-in/check-out behavior.
+    # ============================================================
+
+    guest_one_register = client.post(
+        "/api/v1/guests/register",
+        json={
+            "full_name": (
+                f"Guest One {unique_suffix}"
+            ),
+            "company_name": (
+                "Original Company"
+            ),
+            "reason": (
+                "Original Visit Reason"
+            ),
+            "host_name": (
+                "Original Host"
+            ),
+        },
+    )
+
+    assert (
+        guest_one_register.status_code
+        == 200
+    )
+
+    guest_one_body = (
+        guest_one_register.json()
+    )
+
+    guest_one_id = (
+        guest_one_body["guest"]["id"]
+    )
+
+    guest_one_headers = {
+        "Authorization": (
+            f"Bearer "
+            f"{guest_one_body['guest_token']}"
+        )
+    }
+
+    # ============================================================
+    # Existing Guest Check In Still Works
+    # ============================================================
+
+    guest_one_check_in = client.post(
+        "/api/v1/guests/check-in",
+        headers=guest_one_headers,
+        json=location,
+    )
+
+    assert (
+        guest_one_check_in.status_code
+        == 200
+    )
+
+    assert (
+        guest_one_check_in.json()[
+            "guest"
+        ]["status"]
+        == "checked_in"
+    )
+
+    # ============================================================
+    # Existing Guest Check Out Still Works
+    # ============================================================
+
+    guest_one_check_out = client.post(
+        "/api/v1/guests/check-out",
+        headers=guest_one_headers,
+        json=location,
+    )
+
+    assert (
+        guest_one_check_out.status_code
+        == 200
+    )
+
+    checked_out_guest = (
+        guest_one_check_out.json()[
+            "guest"
+        ]
+    )
+
+    assert (
+        checked_out_guest["status"]
+        == "checked_out"
+    )
+
+    assert (
+        checked_out_guest["check_in_at"]
+        is not None
+    )
+
+    assert (
+        checked_out_guest["check_out_at"]
+        is not None
+    )
+
+    original_company_name = (
+        checked_out_guest[
+            "company_name"
+        ]
+    )
+
+    original_reason = (
+        checked_out_guest["reason"]
+    )
+
+    original_host_name = (
+        checked_out_guest[
+            "host_name"
+        ]
+    )
+
+    original_status = (
+        checked_out_guest["status"]
+    )
+
+    original_check_in_at = (
+        checked_out_guest[
+            "check_in_at"
+        ]
+    )
+
+    original_check_out_at = (
+        checked_out_guest[
+            "check_out_at"
+        ]
+    )
+
+    original_check_in_latitude = (
+        checked_out_guest[
+            "check_in_latitude"
+        ]
+    )
+
+    original_check_out_latitude = (
+        checked_out_guest[
+            "check_out_latitude"
+        ]
+    )
+
+    # ============================================================
+    # Register Guest 2 + Guest 3
+    #
+    # These remain REGISTERED and are used to verify:
+    #
+    # - status filtering
+    # - cursor pagination
+    # - delete behavior
+    # ============================================================
+
+    guest_two_register = client.post(
+        "/api/v1/guests/register",
+        json={
+            "full_name": (
+                f"Guest Two {unique_suffix}"
+            ),
+            "company_name": (
+                "Second Company"
+            ),
+            "reason": (
+                "Second Visit"
+            ),
+            "host_name": (
+                "Second Host"
+            ),
+        },
+    )
+
+    assert (
+        guest_two_register.status_code
+        == 200
+    )
+
+    guest_two_id = (
+        guest_two_register.json()[
+            "guest"
+        ]["id"]
+    )
+
+    guest_three_register = client.post(
+        "/api/v1/guests/register",
+        json={
+            "full_name": (
+                f"Guest Three {unique_suffix}"
+            ),
+            "company_name": (
+                "Third Company"
+            ),
+            "reason": (
+                "Third Visit"
+            ),
+            "host_name": (
+                "Third Host"
+            ),
+        },
+    )
+
+    assert (
+        guest_three_register.status_code
+        == 200
+    )
+
+    guest_three_id = (
+        guest_three_register.json()[
+            "guest"
+        ]["id"]
+    )
+
+    # ============================================================
+    # Existing Admin Guest Cursor Pagination Still Works
+    # ============================================================
+
+    first_page = client.get(
+        (
+            "/api/v1/admin/guests"
+            "?limit=1"
+        ),
+        headers=admin_headers,
+    )
+
+    assert (
+        first_page.status_code
+        == 200
+    )
+
+    first_page_body = (
+        first_page.json()
+    )
+
+    assert len(
+        first_page_body["items"]
+    ) == 1
+
+    # Guest 3 was the latest guest created by this test.
+    assert (
+        first_page_body["items"][0]["id"]
+        == guest_three_id
+    )
+
+    assert (
+        first_page_body["has_more"]
+        is True
+    )
+
+    assert (
+        first_page_body["next_cursor"]
+        is not None
+    )
+
+    second_page = client.get(
+        (
+            "/api/v1/admin/guests"
+            "?limit=1"
+            f"&cursor={first_page_body['next_cursor']}"
+        ),
+        headers=admin_headers,
+    )
+
+    assert (
+        second_page.status_code
+        == 200
+    )
+
+    second_page_body = (
+        second_page.json()
+    )
+
+    assert len(
+        second_page_body["items"]
+    ) == 1
+
+    # Guest 2 is immediately before Guest 3 in descending ID order.
+    assert (
+        second_page_body["items"][0]["id"]
+        == guest_two_id
+    )
+
+    # ============================================================
+    # Existing Admin Guest Status Filter Still Works
+    # ============================================================
+
+    registered_filter = client.get(
+        (
+            "/api/v1/admin/guests"
+            "?status=registered"
+            "&limit=100"
+        ),
+        headers=admin_headers,
+    )
+
+    assert (
+        registered_filter.status_code
+        == 200
+    )
+
+    registered_ids = {
+        item["id"]
+        for item
+        in registered_filter.json()[
+            "items"
+        ]
+    }
+
+    assert (
+        guest_two_id
+        in registered_ids
+    )
+
+    assert (
+        guest_three_id
+        in registered_ids
+    )
+
+    assert (
+        guest_one_id
+        not in registered_ids
+    )
+
+    checked_out_filter = client.get(
+        (
+            "/api/v1/admin/guests"
+            "?status=checked_out"
+            "&limit=100"
+        ),
+        headers=admin_headers,
+    )
+
+    assert (
+        checked_out_filter.status_code
+        == 200
+    )
+
+    checked_out_ids = {
+        item["id"]
+        for item
+        in checked_out_filter.json()[
+            "items"
+        ]
+    }
+
+    assert (
+        guest_one_id
+        in checked_out_ids
+    )
+
+    # ============================================================
+    # Admin Can Partially Update Guest Name
+    # ============================================================
+
+    update_name = client.patch(
+        (
+            "/api/v1/admin/guests/"
+            f"{guest_one_id}"
+        ),
+        headers=admin_headers,
+        json={
+            "full_name": (
+                "  Jamil Chowdhury  "
+            ),
+        },
+    )
+
+    assert (
+        update_name.status_code
+        == 200
+    )
+
+    update_name_body = (
+        update_name.json()
+    )
+
+    # Text is trimmed by the PATCH schema.
+    assert (
+        update_name_body["full_name"]
+        == "Jamil Chowdhury"
+    )
+
+    # ============================================================
+    # Partial PATCH Preserves Unchanged Fields
+    # ============================================================
+
+    assert (
+        update_name_body[
+            "company_name"
+        ]
+        == original_company_name
+    )
+
+    assert (
+        update_name_body["reason"]
+        == original_reason
+    )
+
+    assert (
+        update_name_body["host_name"]
+        == original_host_name
+    )
+
+    # ============================================================
+    # System-Controlled Visit Fields Are Preserved
+    # ============================================================
+
+    assert (
+        update_name_body["status"]
+        == original_status
+    )
+
+    assert (
+        update_name_body[
+            "check_in_at"
+        ]
+        == original_check_in_at
+    )
+
+    assert (
+        update_name_body[
+            "check_out_at"
+        ]
+        == original_check_out_at
+    )
+
+    # ============================================================
+    # GPS values are database Decimal fields.
+    #
+    # JSON representations may differ after a database refresh:
+    #
+    #     "0.0"
+    #     "0E-7"
+    #
+    # These values are numerically identical. Compare them as
+    # Decimal values instead of comparing serialized strings.
+    # ============================================================
+
+    assert Decimal(
+        update_name_body[
+            "check_in_latitude"
+        ]
+    ) == Decimal(
+        original_check_in_latitude
+    )
+
+    assert Decimal(
+        update_name_body[
+            "check_out_latitude"
+        ]
+    ) == Decimal(
+        original_check_out_latitude
+    )
+
+    # ============================================================
+    # Admin Can Update Company / Reason / Host
+    # ============================================================
+
+    update_details = client.patch(
+        (
+            "/api/v1/admin/guests/"
+            f"{guest_one_id}"
+        ),
+        headers=admin_headers,
+        json={
+            "company_name": (
+                "  Ampec Technologies  "
+            ),
+            "reason": (
+                "  Business Meeting  "
+            ),
+            "host_name": (
+                "  Fayezur Rahman  "
+            ),
+        },
+    )
+
+    assert (
+        update_details.status_code
+        == 200
+    )
+
+    update_details_body = (
+        update_details.json()
+    )
+
+    assert (
+        update_details_body[
+            "full_name"
+        ]
+        == "Jamil Chowdhury"
+    )
+
+    assert (
+        update_details_body[
+            "company_name"
+        ]
+        == "Ampec Technologies"
+    )
+
+    assert (
+        update_details_body["reason"]
+        == "Business Meeting"
+    )
+
+    assert (
+        update_details_body[
+            "host_name"
+        ]
+        == "Fayezur Rahman"
+    )
+
+    assert (
+        update_details_body["status"]
+        == "checked_out"
+    )
+
+    # ============================================================
+    # Admin May Clear Optional Host Name
+    # ============================================================
+
+    clear_host = client.patch(
+        (
+            "/api/v1/admin/guests/"
+            f"{guest_one_id}"
+        ),
+        headers=admin_headers,
+        json={
+            "host_name": None,
+        },
+    )
+
+    assert (
+        clear_host.status_code
+        == 200
+    )
+
+    assert (
+        clear_host.json()["host_name"]
+        is None
+    )
+
+    assert (
+        clear_host.json()[
+            "company_name"
+        ]
+        == "Ampec Technologies"
+    )
+
+    # ============================================================
+    # GET /admin/guests Immediately Shows Updated Information
+    # ============================================================
+
+    updated_guest_list = client.get(
+        (
+            "/api/v1/admin/guests"
+            "?limit=100"
+        ),
+        headers=admin_headers,
+    )
+
+    assert (
+        updated_guest_list.status_code
+        == 200
+    )
+
+    updated_guest = next(
+        item
+        for item
+        in updated_guest_list.json()[
+            "items"
+        ]
+        if item["id"] == guest_one_id
+    )
+
+    assert (
+        updated_guest["full_name"]
+        == "Jamil Chowdhury"
+    )
+
+    assert (
+        updated_guest["company_name"]
+        == "Ampec Technologies"
+    )
+
+    assert (
+        updated_guest["reason"]
+        == "Business Meeting"
+    )
+
+    assert (
+        updated_guest["host_name"]
+        is None
+    )
+
+    assert (
+        updated_guest["status"]
+        == "checked_out"
+    )
+
+    # ============================================================
+    # Invalid PATCH Data Returns 422
+    # ============================================================
+
+    invalid_short_name = client.patch(
+        (
+            "/api/v1/admin/guests/"
+            f"{guest_one_id}"
+        ),
+        headers=admin_headers,
+        json={
+            "full_name": "J",
+        },
+    )
+
+    assert (
+        invalid_short_name.status_code
+        == 422
+    )
+
+    invalid_null_company = client.patch(
+        (
+            "/api/v1/admin/guests/"
+            f"{guest_one_id}"
+        ),
+        headers=admin_headers,
+        json={
+            "company_name": None,
+        },
+    )
+
+    assert (
+        invalid_null_company.status_code
+        == 422
+    )
+
+    # Guest status is intentionally system controlled and therefore
+    # is not a valid standalone Admin PATCH operation.
+    status_edit_attempt = client.patch(
+        (
+            "/api/v1/admin/guests/"
+            f"{guest_one_id}"
+        ),
+        headers=admin_headers,
+        json={
+            "status": "registered",
+        },
+    )
+
+    assert (
+        status_edit_attempt.status_code
+        == 422
+    )
+
+    # ============================================================
+    # Unknown Guest PATCH Returns 404
+    # ============================================================
+
+    unknown_guest_id = (
+        9_999_999_999
+    )
+
+    unknown_update = client.patch(
+        (
+            "/api/v1/admin/guests/"
+            f"{unknown_guest_id}"
+        ),
+        headers=admin_headers,
+        json={
+            "full_name": (
+                "Unknown Guest"
+            ),
+        },
+    )
+
+    assert (
+        unknown_update.status_code
+        == 404
+    )
+
+    # ============================================================
+    # Unauthenticated User Cannot Edit Guest
+    # ============================================================
+
+    unauthenticated_update = client.patch(
+        (
+            "/api/v1/admin/guests/"
+            f"{guest_one_id}"
+        ),
+        json={
+            "full_name": (
+                "Unauthenticated Edit"
+            ),
+        },
+    )
+
+    assert (
+        unauthenticated_update.status_code
+        == 401
+    )
+
+    # ============================================================
+    # Authenticated Non-Admin Cannot Edit Guest
+    # ============================================================
+
+    employee_update = client.patch(
+        (
+            "/api/v1/admin/guests/"
+            f"{guest_one_id}"
+        ),
+        headers=employee_headers,
+        json={
+            "full_name": (
+                "Employee Edit Attempt"
+            ),
+        },
+    )
+
+    assert (
+        employee_update.status_code
+        == 403
+    )
+
+    # ============================================================
+    # Authenticated Non-Admin Cannot Delete Guest
+    # ============================================================
+
+    employee_delete = client.delete(
+        (
+            "/api/v1/admin/guests/"
+            f"{guest_two_id}"
+        ),
+        headers=employee_headers,
+    )
+
+    assert (
+        employee_delete.status_code
+        == 403
+    )
+
+    # ============================================================
+    # Unauthenticated User Cannot Delete Guest
+    # ============================================================
+
+    unauthenticated_delete = client.delete(
+        (
+            "/api/v1/admin/guests/"
+            f"{guest_two_id}"
+        )
+    )
+
+    assert (
+        unauthenticated_delete.status_code
+        == 401
+    )
+
+    # ============================================================
+    # Delete Unknown Guest Returns 404
+    # ============================================================
+
+    unknown_delete = client.delete(
+        (
+            "/api/v1/admin/guests/"
+            f"{unknown_guest_id}"
+        ),
+        headers=admin_headers,
+    )
+
+    assert (
+        unknown_delete.status_code
+        == 404
+    )
+
+    # ============================================================
+    # Admin Can Delete Correct Guest
+    # ============================================================
+
+    delete_guest_two = client.delete(
+        (
+            "/api/v1/admin/guests/"
+            f"{guest_two_id}"
+        ),
+        headers=admin_headers,
+    )
+
+    assert (
+        delete_guest_two.status_code
+        == 204
+    )
+
+    assert (
+        delete_guest_two.content
+        == b""
+    )
+
+    # ============================================================
+    # Deleted Guest No Longer Appears In GET /admin/guests
+    # ============================================================
+
+    list_after_delete = client.get(
+        (
+            "/api/v1/admin/guests"
+            "?limit=100"
+        ),
+        headers=admin_headers,
+    )
+
+    assert (
+        list_after_delete.status_code
+        == 200
+    )
+
+    ids_after_delete = {
+        item["id"]
+        for item
+        in list_after_delete.json()[
+            "items"
+        ]
+    }
+
+    assert (
+        guest_two_id
+        not in ids_after_delete
+    )
+
+    # Delete must affect only the requested guest.
+    assert (
+        guest_three_id
+        in ids_after_delete
+    )
+
+    assert (
+        guest_one_id
+        in ids_after_delete
+    )
+
+    # ============================================================
+    # Status Filter Continues Working After Delete
+    # ============================================================
+
+    registered_after_delete = client.get(
+        (
+            "/api/v1/admin/guests"
+            "?status=registered"
+            "&limit=100"
+        ),
+        headers=admin_headers,
+    )
+
+    assert (
+        registered_after_delete.status_code
+        == 200
+    )
+
+    registered_after_delete_ids = {
+        item["id"]
+        for item
+        in registered_after_delete.json()[
+            "items"
+        ]
+    }
+
+    assert (
+        guest_two_id
+        not in registered_after_delete_ids
+    )
+
+    assert (
+        guest_three_id
+        in registered_after_delete_ids
+    )
+
+    # ============================================================
+    # Checked-Out Guest Still Exists And Retains Lifecycle Data
+    # ============================================================
+
+    checked_out_after_edit = client.get(
+        (
+            "/api/v1/admin/guests"
+            "?status=checked_out"
+            "&limit=100"
+        ),
+        headers=admin_headers,
+    )
+
+    assert (
+        checked_out_after_edit.status_code
+        == 200
+    )
+
+    checked_out_after_edit_guest = next(
+        item
+        for item
+        in checked_out_after_edit.json()[
+            "items"
+        ]
+        if item["id"] == guest_one_id
+    )
+
+    assert (
+        checked_out_after_edit_guest[
+            "full_name"
+        ]
+        == "Jamil Chowdhury"
+    )
+
+    assert (
+        checked_out_after_edit_guest[
+            "status"
+        ]
+        == "checked_out"
+    )
+
+    assert (
+        checked_out_after_edit_guest[
+            "check_in_at"
+        ]
+        == original_check_in_at
+    )
+
+    assert (
+        checked_out_after_edit_guest[
+            "check_out_at"
+        ]
+        == original_check_out_at
+    )

@@ -52,6 +52,10 @@ class GuestRepository:
 
         When for_update=True, lock the guest row for the current
         database transaction.
+
+        The row lock is useful for administrative write operations
+        such as Edit/Delete so another concurrent transaction cannot
+        modify the same guest between lookup and commit.
         """
 
         stmt = select(
@@ -69,6 +73,81 @@ class GuestRepository:
         )
 
     # ============================================================
+    # Update Guest
+    # ============================================================
+
+    def update(
+        self,
+        guest: GuestVisit,
+    ) -> GuestVisit:
+        """
+        Flush changes made to an existing guest visit.
+
+        The service layer remains responsible for deciding which
+        guest fields may be changed.
+
+        This repository method intentionally does not accept arbitrary
+        field dictionaries. That prevents database/system-controlled
+        fields from being accidentally overwritten here.
+
+        Example service flow:
+
+            guest = repository.get_by_id(
+                guest_id,
+                for_update=True,
+            )
+
+            guest.full_name = "Updated Name"
+
+            repository.update(
+                guest
+            )
+
+            db.commit()
+        """
+
+        self.db.add(
+            guest
+        )
+
+        self.db.flush()
+
+        return guest
+
+    # ============================================================
+    # Delete Guest
+    # ============================================================
+
+    def delete(
+        self,
+        guest: GuestVisit,
+    ) -> None:
+        """
+        Permanently delete one guest visit.
+
+        The caller must first obtain the exact GuestVisit object,
+        normally using get_by_id(..., for_update=True).
+
+        Transaction commit/rollback remains the responsibility of
+        the service layer.
+
+        Keeping transaction control in the service layer allows:
+
+        - existence validation
+        - authorization
+        - audit logging
+        - safe rollback on database errors
+
+        to happen as one business transaction.
+        """
+
+        self.db.delete(
+            guest
+        )
+
+        self.db.flush()
+
+    # ============================================================
     # Existing Admin Guest Listing
     # ============================================================
 
@@ -83,6 +162,15 @@ class GuestRepository:
         Existing cursor-based administrator guest listing.
 
         Existing behavior is unchanged.
+
+        After an administrator edits a guest and the transaction is
+        committed, this query immediately returns the updated values.
+
+        After an administrator permanently deletes a guest and the
+        transaction is committed, that guest naturally disappears
+        from this listing.
+
+        Cursor pagination and status filtering remain unchanged.
         """
 
         stmt = select(
