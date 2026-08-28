@@ -12,6 +12,9 @@ from app.models.leave_attachment import LeaveAttachment
 from app.models.leave_request import LeaveRequest
 from app.models.leave_request_date import LeaveRequestDate
 from app.models.refresh_token import RefreshToken
+from app.models.shift import Shift
+from app.models.shift_assignment import ShiftAssignment
+from app.models.shift_day_override import ShiftDayOverride
 from app.models.user import User
 
 
@@ -24,5 +27,8 @@ __all__ = [
     "LeaveRequest",
     "LeaveRequestDate",
     "RefreshToken",
+    "Shift",
+    "ShiftAssignment",
+    "ShiftDayOverride",
     "User",
 ]

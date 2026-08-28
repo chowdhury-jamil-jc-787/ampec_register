@@ -9,6 +9,7 @@ from app.api.v1.endpoints import (
     auth,
     guests,
     leave_requests,
+    shifts,
 )
 
 
@@ -78,6 +79,17 @@ router.include_router(
     leave_requests.admin_router,
     prefix="/admin/leave-requests",
     tags=["Admin Leave Management"],
+)
+
+
+# ============================================================
+# Shift Management - Administrator
+# ============================================================
+
+router.include_router(
+    shifts.router,
+    prefix="/admin",
+    tags=["Admin Shift Management"],
 )
 
 

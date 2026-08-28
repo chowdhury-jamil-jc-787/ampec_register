@@ -45,6 +45,28 @@ Leave Management flow
 - Admin Leave Calendar
 - Approved-only Leave Calendar filtering
 - Leave Calendar date-range validation
+
+Shift Management flow
+---------------------
+- Employee blocked from Admin Shift Management
+- Shift create/list/detail/update/delete
+- Shift code conflict protection
+- Day and overnight Shift support
+- Operator Shift Assignment creation
+- Assignment list/detail/update/delete
+- Assignment overlap protection
+- Historical Assignment delete protection
+- Used Shift delete protection
+- Day Override create/list/detail/update/delete
+- Normal On -> Off override
+- Normal Off -> On override
+- One-day Shift change
+- Reset override to normal schedule
+- Weekly Monday-Sunday roster
+- Approved Annual Leave -> A/L
+- Approved Sick Leave -> S/L
+- Pending Leave does not override Shift
+- Role-independent roster membership through Shift Assignment
 """
 
 from datetime import UTC, datetime, timedelta
@@ -1929,3 +1951,1452 @@ def test_leave_management_flow(
         ]["status"]
         == "rejected"
     )
+
+
+def test_shift_management_flow() -> None:
+    # ============================================================
+    # Database Setup
+    # ============================================================
+
+    Base.metadata.create_all(
+        engine
+    )
+
+    # ------------------------------------------------------------
+    # Use unique test identities/codes on every run so this test is
+    # safe even when the local integration database is persistent.
+    # ------------------------------------------------------------
+
+    unique_suffix = (
+        datetime.now(UTC)
+        .strftime("%Y%m%d%H%M%S%f")
+    )
+
+    admin_username = (
+        f"shift-admin-{unique_suffix}"
+    )
+
+    employee_username = (
+        f"shift-employee-{unique_suffix}"
+    )
+
+    admin_password = (
+        "Shift-integration-admin-123"
+    )
+
+    employee_password = (
+        "Shift-integration-employee-123"
+    )
+
+    with SessionLocal() as db:
+        admin = User(
+            employee_no=(
+                f"SHIFT-ADMIN-{unique_suffix}"
+            ),
+            username=admin_username,
+            full_name=(
+                "Shift Integration Admin"
+            ),
+            department="Management",
+            position="Administrator",
+            access_page="admin",
+            password_hash=hash_password(
+                admin_password
+            ),
+            role="admin",
+            is_active=True,
+        )
+
+        employee = User(
+            employee_no=(
+                f"SHIFT-E-{unique_suffix}"
+            ),
+            username=employee_username,
+            full_name=(
+                "Shift Integration Operator"
+            ),
+            department="Production",
+            position="Operator",
+            access_page="employee",
+            password_hash=hash_password(
+                employee_password
+            ),
+            role="employee",
+            is_active=True,
+        )
+
+        db.add(
+            admin
+        )
+
+        db.add(
+            employee
+        )
+
+        db.commit()
+
+    client = TestClient(
+        app
+    )
+
+    # ============================================================
+    # Admin Login
+    # ============================================================
+
+    admin_login = client.post(
+        "/api/v1/auth/login",
+        json={
+            "username": admin_username,
+            "password": admin_password,
+        },
+    )
+
+    assert (
+        admin_login.status_code
+        == 200
+    )
+
+    admin_headers = {
+        "Authorization": (
+            f"Bearer "
+            f"{admin_login.json()['access_token']}"
+        )
+    }
+
+    # ============================================================
+    # Employee Login
+    # ============================================================
+
+    employee_login = client.post(
+        "/api/v1/auth/login",
+        json={
+            "username": employee_username,
+            "password": employee_password,
+        },
+    )
+
+    assert (
+        employee_login.status_code
+        == 200
+    )
+
+    employee_headers = {
+        "Authorization": (
+            f"Bearer "
+            f"{employee_login.json()['access_token']}"
+        )
+    }
+
+    employee_me = client.get(
+        "/api/v1/auth/me",
+        headers=employee_headers,
+    )
+
+    assert (
+        employee_me.status_code
+        == 200
+    )
+
+    employee_id = (
+        employee_me.json()["id"]
+    )
+
+    # ============================================================
+    # Employee Must Not Access Admin Shift Management
+    # ============================================================
+
+    employee_shift_attempt = client.get(
+        "/api/v1/admin/shifts",
+        headers=employee_headers,
+    )
+
+    assert (
+        employee_shift_attempt.status_code
+        == 403
+    )
+
+    employee_roster_attempt = client.get(
+        (
+            "/api/v1/admin/shift-roster"
+            "?week_start=2099-09-10"
+        ),
+        headers=employee_headers,
+    )
+
+    assert (
+        employee_roster_attempt.status_code
+        == 403
+    )
+
+    # ============================================================
+    # Create Temporary Unused Shift
+    # ============================================================
+
+    temporary_shift = client.post(
+        "/api/v1/admin/shifts",
+        headers=admin_headers,
+        json={
+            "name": (
+                "Temporary Integration Shift"
+            ),
+            "code": (
+                f"TMP{unique_suffix}"
+            ),
+            "start_time": "09:00:00",
+            "end_time": "17:00:00",
+            "break_minutes": 30,
+            "description": (
+                "Temporary unused shift"
+            ),
+        },
+    )
+
+    assert (
+        temporary_shift.status_code
+        == 201
+    )
+
+    temporary_shift_id = (
+        temporary_shift.json()["id"]
+    )
+
+    # ============================================================
+    # Unused Shift Can Be Deleted
+    # ============================================================
+
+    delete_temporary_shift = client.delete(
+        (
+            "/api/v1/admin/shifts/"
+            f"{temporary_shift_id}"
+        ),
+        headers=admin_headers,
+    )
+
+    assert (
+        delete_temporary_shift.status_code
+        == 204
+    )
+
+    deleted_temporary_detail = client.get(
+        (
+            "/api/v1/admin/shifts/"
+            f"{temporary_shift_id}"
+        ),
+        headers=admin_headers,
+    )
+
+    assert (
+        deleted_temporary_detail.status_code
+        == 404
+    )
+
+    # ============================================================
+    # Create Day Shift
+    # ============================================================
+
+    day_shift_code = (
+        f"DAY{unique_suffix}"
+    )
+
+    create_day_shift = client.post(
+        "/api/v1/admin/shifts",
+        headers=admin_headers,
+        json={
+            "name": (
+                "Integration Day Shift"
+            ),
+            "code": day_shift_code,
+            "start_time": "08:00:00",
+            "end_time": "17:00:00",
+            "break_minutes": 60,
+            "description": (
+                "Integration normal day shift"
+            ),
+        },
+    )
+
+    assert (
+        create_day_shift.status_code
+        == 201
+    )
+
+    day_shift_body = (
+        create_day_shift.json()
+    )
+
+    day_shift_id = (
+        day_shift_body["id"]
+    )
+
+    assert (
+        day_shift_body["code"]
+        == day_shift_code.upper()
+    )
+
+    assert (
+        day_shift_body["start_time"]
+        == "08:00:00"
+    )
+
+    assert (
+        day_shift_body["end_time"]
+        == "17:00:00"
+    )
+
+    assert (
+        day_shift_body["is_active"]
+        is True
+    )
+
+    # ============================================================
+    # Create Overnight Night Shift
+    # ============================================================
+
+    night_shift_code = (
+        f"NIGHT{unique_suffix}"
+    )
+
+    create_night_shift = client.post(
+        "/api/v1/admin/shifts",
+        headers=admin_headers,
+        json={
+            "name": (
+                "Integration Night Shift"
+            ),
+            "code": night_shift_code,
+            "start_time": "18:00:00",
+            "end_time": "02:00:00",
+            "break_minutes": 30,
+            "description": (
+                "Integration overnight shift"
+            ),
+        },
+    )
+
+    assert (
+        create_night_shift.status_code
+        == 201
+    )
+
+    night_shift_body = (
+        create_night_shift.json()
+    )
+
+    night_shift_id = (
+        night_shift_body["id"]
+    )
+
+    assert (
+        night_shift_body["start_time"]
+        == "18:00:00"
+    )
+
+    assert (
+        night_shift_body["end_time"]
+        == "02:00:00"
+    )
+
+    # ============================================================
+    # Duplicate Shift Code Must Be Rejected
+    # ============================================================
+
+    duplicate_shift = client.post(
+        "/api/v1/admin/shifts",
+        headers=admin_headers,
+        json={
+            "name": (
+                "Duplicate Integration Shift"
+            ),
+            "code": day_shift_code,
+            "start_time": "07:00:00",
+            "end_time": "15:00:00",
+            "break_minutes": 30,
+        },
+    )
+
+    assert (
+        duplicate_shift.status_code
+        == 409
+    )
+
+    # ============================================================
+    # Admin Shift List
+    # ============================================================
+
+    shift_list = client.get(
+        (
+            "/api/v1/admin/shifts"
+            "?active=true"
+            "&limit=100"
+        ),
+        headers=admin_headers,
+    )
+
+    assert (
+        shift_list.status_code
+        == 200
+    )
+
+    shift_list_body = (
+        shift_list.json()
+    )
+
+    assert (
+        shift_list_body["limit"]
+        == 100
+    )
+
+    assert any(
+        item["id"] == day_shift_id
+        for item
+        in shift_list_body["items"]
+    )
+
+    assert any(
+        item["id"] == night_shift_id
+        for item
+        in shift_list_body["items"]
+    )
+
+    # ============================================================
+    # Admin Shift Detail
+    # ============================================================
+
+    day_shift_detail = client.get(
+        (
+            "/api/v1/admin/shifts/"
+            f"{day_shift_id}"
+        ),
+        headers=admin_headers,
+    )
+
+    assert (
+        day_shift_detail.status_code
+        == 200
+    )
+
+    assert (
+        day_shift_detail.json()["id"]
+        == day_shift_id
+    )
+
+    # ============================================================
+    # Update Shift
+    # ============================================================
+
+    update_day_shift = client.patch(
+        (
+            "/api/v1/admin/shifts/"
+            f"{day_shift_id}"
+        ),
+        headers=admin_headers,
+        json={
+            "name": (
+                "Integration Day Shift Updated"
+            ),
+            "break_minutes": 45,
+        },
+    )
+
+    assert (
+        update_day_shift.status_code
+        == 200
+    )
+
+    assert (
+        update_day_shift.json()["name"]
+        == "Integration Day Shift Updated"
+    )
+
+    assert (
+        update_day_shift.json()[
+            "break_minutes"
+        ]
+        == 45
+    )
+
+    # ============================================================
+    # Create Normal Weekly Shift Assignment
+    #
+    # 2099-09-07 = Monday
+    # 2099-09-08 = Tuesday
+    # 2099-09-09 = Wednesday
+    # 2099-09-10 = Thursday
+    # 2099-09-11 = Friday
+    # 2099-09-12 = Saturday
+    # 2099-09-13 = Sunday
+    # ============================================================
+
+    assignment_create = client.post(
+        "/api/v1/admin/shift-assignments",
+        headers=admin_headers,
+        json={
+            "user_id": employee_id,
+            "shift_id": day_shift_id,
+            "effective_from": "2099-09-07",
+            "effective_to": "2099-09-13",
+            "monday_on": True,
+            "tuesday_on": True,
+            "wednesday_on": True,
+            "thursday_on": True,
+            "friday_on": True,
+            "saturday_on": False,
+            "sunday_on": False,
+        },
+    )
+
+    assert (
+        assignment_create.status_code
+        == 201
+    )
+
+    assignment_body = (
+        assignment_create.json()
+    )
+
+    assignment_id = (
+        assignment_body["id"]
+    )
+
+    assert (
+        assignment_body["user_id"]
+        == employee_id
+    )
+
+    assert (
+        assignment_body["shift_id"]
+        == day_shift_id
+    )
+
+    assert (
+        assignment_body["monday_on"]
+        is True
+    )
+
+    assert (
+        assignment_body["saturday_on"]
+        is False
+    )
+
+    # ============================================================
+    # Assignment Detail
+    # ============================================================
+
+    assignment_detail = client.get(
+        (
+            "/api/v1/admin/"
+            "shift-assignments/"
+            f"{assignment_id}"
+        ),
+        headers=admin_headers,
+    )
+
+    assert (
+        assignment_detail.status_code
+        == 200
+    )
+
+    assert (
+        assignment_detail.json()["id"]
+        == assignment_id
+    )
+
+    # ============================================================
+    # Assignment List
+    # ============================================================
+
+    assignment_list = client.get(
+        (
+            "/api/v1/admin/"
+            "shift-assignments"
+            f"?user_id={employee_id}"
+            "&active=true"
+            "&limit=100"
+        ),
+        headers=admin_headers,
+    )
+
+    assert (
+        assignment_list.status_code
+        == 200
+    )
+
+    assert any(
+        item["id"] == assignment_id
+        for item
+        in assignment_list.json()[
+            "items"
+        ]
+    )
+
+    # ============================================================
+    # Overlapping Active Assignment Must Be Rejected
+    # ============================================================
+
+    overlapping_assignment = client.post(
+        "/api/v1/admin/shift-assignments",
+        headers=admin_headers,
+        json={
+            "user_id": employee_id,
+            "shift_id": night_shift_id,
+            "effective_from": "2099-09-09",
+            "effective_to": "2099-09-20",
+            "monday_on": True,
+            "tuesday_on": True,
+            "wednesday_on": True,
+            "thursday_on": True,
+            "friday_on": True,
+            "saturday_on": False,
+            "sunday_on": False,
+        },
+    )
+
+    assert (
+        overlapping_assignment.status_code
+        == 409
+    )
+
+    # ============================================================
+    # Helper - Get This Employee's Weekly Roster
+    # ============================================================
+
+    def get_employee_roster():
+        roster_response = client.get(
+            (
+                "/api/v1/admin/shift-roster"
+                "?week_start=2099-09-10"
+            ),
+            headers=admin_headers,
+        )
+
+        assert (
+            roster_response.status_code
+            == 200
+        )
+
+        roster_body = (
+            roster_response.json()
+        )
+
+        assert (
+            roster_body["week_start"]
+            == "2099-09-07"
+        )
+
+        assert (
+            roster_body["week_end"]
+            == "2099-09-13"
+        )
+
+        operator = next(
+            item
+            for item
+            in roster_body["operators"]
+            if (
+                item["user_id"]
+                == employee_id
+            )
+        )
+
+        assert (
+            operator["full_name"]
+            == "Shift Integration Operator"
+        )
+
+        assert (
+            operator["position"]
+            == "Operator"
+        )
+
+        return {
+            item["date"]: item
+            for item
+            in operator["days"]
+        }
+
+    # ============================================================
+    # Normal Weekly Roster
+    # ============================================================
+
+    normal_days = (
+        get_employee_roster()
+    )
+
+    assert (
+        normal_days[
+            "2099-09-07"
+        ]["status"]
+        == "on"
+    )
+
+    assert (
+        normal_days[
+            "2099-09-07"
+        ]["display"]
+        == "On"
+    )
+
+    assert (
+        normal_days[
+            "2099-09-07"
+        ]["shift_id"]
+        == day_shift_id
+    )
+
+    assert (
+        normal_days[
+            "2099-09-12"
+        ]["status"]
+        == "off"
+    )
+
+    assert (
+        normal_days[
+            "2099-09-12"
+        ]["display"]
+        == "Off"
+    )
+
+    # ============================================================
+    # Day Override - Normal On -> Off
+    # ============================================================
+
+    create_off_override = client.post(
+        "/api/v1/admin/shift-overrides",
+        headers=admin_headers,
+        json={
+            "user_id": employee_id,
+            "override_date": "2099-09-09",
+            "override_type": "off",
+            "shift_id": None,
+            "reason": (
+                "Integration roster day off"
+            ),
+        },
+    )
+
+    assert (
+        create_off_override.status_code
+        == 201
+    )
+
+    off_override_id = (
+        create_off_override.json()["id"]
+    )
+
+    assert (
+        create_off_override.json()[
+            "override_type"
+        ]
+        == "off"
+    )
+
+    assert (
+        create_off_override.json()[
+            "shift_id"
+        ]
+        is None
+    )
+
+    # ============================================================
+    # Override List
+    # ============================================================
+
+    override_list = client.get(
+        (
+            "/api/v1/admin/shift-overrides"
+            f"?user_id={employee_id}"
+            "&start_date=2099-09-07"
+            "&end_date=2099-09-13"
+            "&limit=100"
+        ),
+        headers=admin_headers,
+    )
+
+    assert (
+        override_list.status_code
+        == 200
+    )
+
+    assert any(
+        item["id"] == off_override_id
+        for item
+        in override_list.json()["items"]
+    )
+
+    # ============================================================
+    # Override Detail
+    # ============================================================
+
+    override_detail = client.get(
+        (
+            "/api/v1/admin/"
+            "shift-overrides/"
+            f"{off_override_id}"
+        ),
+        headers=admin_headers,
+    )
+
+    assert (
+        override_detail.status_code
+        == 200
+    )
+
+    assert (
+        override_detail.json()["id"]
+        == off_override_id
+    )
+
+    overridden_off_days = (
+        get_employee_roster()
+    )
+
+    assert (
+        overridden_off_days[
+            "2099-09-09"
+        ]["status"]
+        == "off"
+    )
+
+    assert (
+        overridden_off_days[
+            "2099-09-09"
+        ]["override_id"]
+        == off_override_id
+    )
+
+    # ============================================================
+    # Update Override - One-Day Shift Change
+    # ============================================================
+
+    change_override_shift = client.patch(
+        (
+            "/api/v1/admin/"
+            "shift-overrides/"
+            f"{off_override_id}"
+        ),
+        headers=admin_headers,
+        json={
+            "override_type": (
+                "shift_change"
+            ),
+            "shift_id": night_shift_id,
+            "reason": (
+                "Cover integration night shift"
+            ),
+        },
+    )
+
+    assert (
+        change_override_shift.status_code
+        == 200
+    )
+
+    assert (
+        change_override_shift.json()[
+            "override_type"
+        ]
+        == "shift_change"
+    )
+
+    assert (
+        change_override_shift.json()[
+            "shift_id"
+        ]
+        == night_shift_id
+    )
+
+    changed_shift_days = (
+        get_employee_roster()
+    )
+
+    assert (
+        changed_shift_days[
+            "2099-09-09"
+        ]["status"]
+        == "on"
+    )
+
+    assert (
+        changed_shift_days[
+            "2099-09-09"
+        ]["shift_id"]
+        == night_shift_id
+    )
+
+    assert (
+        changed_shift_days[
+            "2099-09-09"
+        ]["shift_name"]
+        == "Integration Night Shift"
+    )
+
+    assert (
+        changed_shift_days[
+            "2099-09-09"
+        ]["start_time"]
+        == "18:00:00"
+    )
+
+    assert (
+        changed_shift_days[
+            "2099-09-09"
+        ]["end_time"]
+        == "02:00:00"
+    )
+
+    # ============================================================
+    # Delete Override - Reset To Normal Schedule
+    # ============================================================
+
+    delete_changed_override = client.delete(
+        (
+            "/api/v1/admin/"
+            "shift-overrides/"
+            f"{off_override_id}"
+        ),
+        headers=admin_headers,
+    )
+
+    assert (
+        delete_changed_override.status_code
+        == 204
+    )
+
+    reset_days = (
+        get_employee_roster()
+    )
+
+    assert (
+        reset_days[
+            "2099-09-09"
+        ]["status"]
+        == "on"
+    )
+
+    assert (
+        reset_days[
+            "2099-09-09"
+        ]["shift_id"]
+        == day_shift_id
+    )
+
+    assert (
+        reset_days[
+            "2099-09-09"
+        ]["override_id"]
+        is None
+    )
+
+    # ============================================================
+    # Day Override - Normal Off -> On
+    # ============================================================
+
+    saturday_on_override = client.post(
+        "/api/v1/admin/shift-overrides",
+        headers=admin_headers,
+        json={
+            "user_id": employee_id,
+            "override_date": "2099-09-12",
+            "override_type": "on",
+            "shift_id": day_shift_id,
+            "reason": (
+                "Integration Saturday work"
+            ),
+        },
+    )
+
+    assert (
+        saturday_on_override.status_code
+        == 201
+    )
+
+    saturday_override_id = (
+        saturday_on_override.json()["id"]
+    )
+
+    saturday_on_days = (
+        get_employee_roster()
+    )
+
+    assert (
+        saturday_on_days[
+            "2099-09-12"
+        ]["status"]
+        == "on"
+    )
+
+    assert (
+        saturday_on_days[
+            "2099-09-12"
+        ]["shift_id"]
+        == day_shift_id
+    )
+
+    # ============================================================
+    # Reset Saturday Override
+    # ============================================================
+
+    reset_saturday = client.delete(
+        (
+            "/api/v1/admin/"
+            "shift-overrides/"
+            f"{saturday_override_id}"
+        ),
+        headers=admin_headers,
+    )
+
+    assert (
+        reset_saturday.status_code
+        == 204
+    )
+
+    saturday_reset_days = (
+        get_employee_roster()
+    )
+
+    assert (
+        saturday_reset_days[
+            "2099-09-12"
+        ]["status"]
+        == "off"
+    )
+
+    # ============================================================
+    # Approved Annual Leave Must Override Shift -> A/L
+    # ============================================================
+
+    annual_leave = client.post(
+        "/api/v1/leave-requests",
+        headers=employee_headers,
+        json={
+            "leave_type": "annual_leave",
+            "dates": [
+                "2099-09-10",
+            ],
+            "reason": (
+                "Shift roster annual leave test"
+            ),
+        },
+    )
+
+    assert (
+        annual_leave.status_code
+        == 201
+    )
+
+    annual_leave_id = (
+        annual_leave.json()["id"]
+    )
+
+    approve_annual = client.patch(
+        (
+            "/api/v1/admin/leave-requests/"
+            f"{annual_leave_id}/approve"
+        ),
+        headers=admin_headers,
+        json={
+            "note": (
+                "Approved for shift roster test"
+            ),
+        },
+    )
+
+    assert (
+        approve_annual.status_code
+        == 200
+    )
+
+    assert (
+        approve_annual.json()["status"]
+        == "approved"
+    )
+
+    annual_leave_days = (
+        get_employee_roster()
+    )
+
+    annual_roster_day = (
+        annual_leave_days[
+            "2099-09-10"
+        ]
+    )
+
+    assert (
+        annual_roster_day["status"]
+        == "leave"
+    )
+
+    assert (
+        annual_roster_day["display"]
+        == "A/L"
+    )
+
+    assert (
+        annual_roster_day[
+            "leave_request_id"
+        ]
+        == annual_leave_id
+    )
+
+    assert (
+        annual_roster_day["leave_type"]
+        == "annual_leave"
+    )
+
+    # Normal Shift information remains available underneath Leave.
+    assert (
+        annual_roster_day["shift_id"]
+        == day_shift_id
+    )
+
+    # ============================================================
+    # Approved Sick Leave Must Override Shift -> S/L
+    #
+    # Certificate is intentionally not uploaded because current
+    # backend rules allow Admin approval while certificate_status
+    # remains pending.
+    # ============================================================
+
+    sick_leave = client.post(
+        "/api/v1/leave-requests",
+        headers=employee_headers,
+        json={
+            "leave_type": "sick_leave",
+            "dates": [
+                "2099-09-08",
+            ],
+            "reason": (
+                "Shift roster sick leave test"
+            ),
+        },
+    )
+
+    assert (
+        sick_leave.status_code
+        == 201
+    )
+
+    sick_leave_id = (
+        sick_leave.json()["id"]
+    )
+
+    assert (
+        sick_leave.json()[
+            "certificate_status"
+        ]
+        == "pending"
+    )
+
+    approve_sick = client.patch(
+        (
+            "/api/v1/admin/leave-requests/"
+            f"{sick_leave_id}/approve"
+        ),
+        headers=admin_headers,
+        json={
+            "note": (
+                "Approved for roster S/L test"
+            ),
+        },
+    )
+
+    assert (
+        approve_sick.status_code
+        == 200
+    )
+
+    sick_leave_days = (
+        get_employee_roster()
+    )
+
+    sick_roster_day = (
+        sick_leave_days[
+            "2099-09-08"
+        ]
+    )
+
+    assert (
+        sick_roster_day["status"]
+        == "leave"
+    )
+
+    assert (
+        sick_roster_day["display"]
+        == "S/L"
+    )
+
+    assert (
+        sick_roster_day[
+            "leave_request_id"
+        ]
+        == sick_leave_id
+    )
+
+    assert (
+        sick_roster_day["leave_type"]
+        == "sick_leave"
+    )
+
+    # ============================================================
+    # Pending Leave Must NOT Override Shift
+    # ============================================================
+
+    pending_leave = client.post(
+        "/api/v1/leave-requests",
+        headers=employee_headers,
+        json={
+            "leave_type": "casual_leave",
+            "dates": [
+                "2099-09-11",
+            ],
+            "reason": (
+                "Pending shift roster leave test"
+            ),
+        },
+    )
+
+    assert (
+        pending_leave.status_code
+        == 201
+    )
+
+    pending_leave_id = (
+        pending_leave.json()["id"]
+    )
+
+    assert (
+        pending_leave.json()["status"]
+        == "pending"
+    )
+
+    pending_leave_days = (
+        get_employee_roster()
+    )
+
+    pending_roster_day = (
+        pending_leave_days[
+            "2099-09-11"
+        ]
+    )
+
+    assert (
+        pending_roster_day["status"]
+        == "on"
+    )
+
+    assert (
+        pending_roster_day["display"]
+        == "On"
+    )
+
+    assert (
+        pending_roster_day[
+            "leave_request_id"
+        ]
+        is None
+    )
+
+    assert (
+        pending_roster_day["leave_type"]
+        is None
+    )
+
+    # ============================================================
+    # Update Assignment Weekly Pattern
+    # ============================================================
+
+    update_assignment = client.patch(
+        (
+            "/api/v1/admin/"
+            "shift-assignments/"
+            f"{assignment_id}"
+        ),
+        headers=admin_headers,
+        json={
+            "sunday_on": True,
+        },
+    )
+
+    assert (
+        update_assignment.status_code
+        == 200
+    )
+
+    assert (
+        update_assignment.json()[
+            "sunday_on"
+        ]
+        is True
+    )
+
+    updated_assignment_days = (
+        get_employee_roster()
+    )
+
+    assert (
+        updated_assignment_days[
+            "2099-09-13"
+        ]["status"]
+        == "on"
+    )
+
+    # ============================================================
+    # Used Shift Must Not Be Permanently Deleted
+    # ============================================================
+
+    delete_used_shift = client.delete(
+        (
+            "/api/v1/admin/shifts/"
+            f"{day_shift_id}"
+        ),
+        headers=admin_headers,
+    )
+
+    assert (
+        delete_used_shift.status_code
+        == 409
+    )
+
+    # ============================================================
+    # Historical Assignment
+    #
+    # A past assignment can exist alongside the future 2099 one
+    # because the date ranges do not overlap.
+    # ============================================================
+
+    historical_assignment = client.post(
+        "/api/v1/admin/shift-assignments",
+        headers=admin_headers,
+        json={
+            "user_id": employee_id,
+            "shift_id": night_shift_id,
+            "effective_from": "2020-01-01",
+            "effective_to": "2020-01-31",
+            "monday_on": True,
+            "tuesday_on": True,
+            "wednesday_on": True,
+            "thursday_on": True,
+            "friday_on": True,
+            "saturday_on": False,
+            "sunday_on": False,
+        },
+    )
+
+    assert (
+        historical_assignment.status_code
+        == 201
+    )
+
+    historical_assignment_id = (
+        historical_assignment.json()["id"]
+    )
+
+    # ============================================================
+    # Historical Assignment Cannot Be Permanently Deleted
+    # ============================================================
+
+    delete_historical_assignment = (
+        client.delete(
+            (
+                "/api/v1/admin/"
+                "shift-assignments/"
+                f"{historical_assignment_id}"
+            ),
+            headers=admin_headers,
+        )
+    )
+
+    assert (
+        delete_historical_assignment
+        .status_code
+        == 409
+    )
+
+    # ============================================================
+    # Historical Assignment Can Be Deactivated
+    # ============================================================
+
+    deactivate_historical = client.patch(
+        (
+            "/api/v1/admin/"
+            "shift-assignments/"
+            f"{historical_assignment_id}"
+        ),
+        headers=admin_headers,
+        json={
+            "is_active": False,
+        },
+    )
+
+    assert (
+        deactivate_historical.status_code
+        == 200
+    )
+
+    assert (
+        deactivate_historical.json()[
+            "is_active"
+        ]
+        is False
+    )
+
+    # ============================================================
+    # Future Assignment Can Be Permanently Deleted
+    # ============================================================
+
+    delete_future_assignment = client.delete(
+        (
+            "/api/v1/admin/"
+            "shift-assignments/"
+            f"{assignment_id}"
+        ),
+        headers=admin_headers,
+    )
+
+    assert (
+        delete_future_assignment.status_code
+        == 204
+    )
+
+    deleted_assignment_detail = client.get(
+        (
+            "/api/v1/admin/"
+            "shift-assignments/"
+            f"{assignment_id}"
+        ),
+        headers=admin_headers,
+    )
+
+    assert (
+        deleted_assignment_detail.status_code
+        == 404
+    )
+
+    # ============================================================
+    # Cancel Pending Leave Used By This Test
+    # ============================================================
+
+    cancel_pending_leave = client.patch(
+        (
+            "/api/v1/leave-requests/"
+            f"{pending_leave_id}/cancel"
+        ),
+        headers=employee_headers,
+        json={
+            "reason": (
+                "Shift integration test cleanup"
+            ),
+        },
+    )
+
+    assert (
+        cancel_pending_leave.status_code
+        == 200
+    )
+
+    assert (
+        cancel_pending_leave.json()["status"]
+        == "cancelled"
+    )
+
