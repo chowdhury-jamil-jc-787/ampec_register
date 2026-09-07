@@ -1550,6 +1550,19 @@ def delete_assignment(
     actor: User,
     context: AuditContext,
 ) -> None:
+    """Permanently delete a Shift Assignment.
+
+    Admin may permanently delete any assignment, including:
+
+    - future assignments
+    - assignments that have already started
+    - current assignments
+    - historical assignments
+
+    The delete action is still recorded in the audit log before
+    the assignment row is removed.
+    """
+
     repository = ShiftRepository(
         db
     )
@@ -1565,35 +1578,6 @@ def delete_assignment(
             404,
             "shift_assignment_not_found",
             "Shift assignment was not found",
-        )
-
-    # ------------------------------------------------------------
-    # Historical protection.
-    #
-    # Once an assignment has started, permanently deleting it would
-    # change historical weekly rosters.
-    #
-    # Admin can still PATCH:
-    #
-    #     is_active = false
-    #
-    # or set effective_to.
-    #
-    # Future assignments can be physically deleted.
-    # ------------------------------------------------------------
-
-    if (
-        assignment.effective_from
-        <= _business_today()
-    ):
-        raise AppError(
-            409,
-            "shift_assignment_has_history",
-            (
-                "This shift assignment has already "
-                "started. Deactivate or end the "
-                "assignment instead of deleting it."
-            ),
         )
 
     metadata = {
@@ -1613,6 +1597,9 @@ def delete_assignment(
             if assignment.effective_to
             is not None
             else None
+        ),
+        "is_active": (
+            assignment.is_active
         ),
     }
 

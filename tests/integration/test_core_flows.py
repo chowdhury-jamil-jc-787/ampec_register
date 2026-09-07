@@ -57,7 +57,7 @@ Shift Management flow
 - Operator Shift Assignment creation
 - Assignment list/detail/update/delete
 - Assignment overlap protection
-- Historical Assignment delete protection
+- Admin can permanently delete historical Shift Assignments
 - Used Shift delete protection
 - Day Override create/list/detail/update/delete
 - Normal On -> Off override
@@ -3376,7 +3376,10 @@ def test_shift_management_flow() -> None:
     )
 
     # ============================================================
-    # Historical Assignment Cannot Be Permanently Deleted
+    # Historical Assignment Can Be Permanently Deleted
+    #
+    # Admin is intentionally allowed to permanently delete Shift
+    # Assignments even after they have started or become historical.
     # ============================================================
 
     delete_historical_assignment = (
@@ -3393,35 +3396,30 @@ def test_shift_management_flow() -> None:
     assert (
         delete_historical_assignment
         .status_code
-        == 409
+        == 204
+    )
+
+    assert (
+        delete_historical_assignment.content
+        == b""
     )
 
     # ============================================================
-    # Historical Assignment Can Be Deactivated
+    # Deleted Historical Assignment Must No Longer Exist
     # ============================================================
 
-    deactivate_historical = client.patch(
+    deleted_historical_detail = client.get(
         (
             "/api/v1/admin/"
             "shift-assignments/"
             f"{historical_assignment_id}"
         ),
         headers=admin_headers,
-        json={
-            "is_active": False,
-        },
     )
 
     assert (
-        deactivate_historical.status_code
-        == 200
-    )
-
-    assert (
-        deactivate_historical.json()[
-            "is_active"
-        ]
-        is False
+        deleted_historical_detail.status_code
+        == 404
     )
 
     # ============================================================
