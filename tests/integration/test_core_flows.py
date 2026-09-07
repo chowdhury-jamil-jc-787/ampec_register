@@ -15,6 +15,7 @@ Core Attendance / Guest flow
 - New-day Clock In after a forgotten Clock Out
 - Admin historical missing Clock Out correction
 - Admin Clock Out of a currently active employee
+- Repeated Admin Clock Out is idempotent and preserves the original Clock Out time
 - Attendance status updates
 - Guest registration
 - Guest Clock In / Clock Out
@@ -604,6 +605,59 @@ def test_employee_and_guest_core_flow() -> None:
         admin_live_clock_out
         .json()["check_out_at"]
         is not None
+    )
+
+    original_admin_clock_out_at = (
+        admin_live_clock_out
+        .json()["check_out_at"]
+    )
+
+    # ============================================================
+    # Repeated Admin Clock Out Must Be Idempotent
+    #
+    # A stale UI, double tap, retry, or repeated PATCH must not
+    # return 409 once the attendance is already checked out.
+    #
+    # The backend should simply return the existing completed
+    # attendance and MUST NOT overwrite its original Clock Out time.
+    # ============================================================
+
+    repeat_admin_live_clock_out = client.patch(
+        (
+            "/api/v1/admin/attendance/"
+            f"{new_day_attendance_id}/clock-out"
+        ),
+        headers=admin_headers,
+        json={
+            "reason": (
+                "Integration test repeated "
+                "administrator Clock Out"
+            ),
+        },
+    )
+
+    assert (
+        repeat_admin_live_clock_out.status_code
+        == 200
+    )
+
+    repeat_admin_clock_out_body = (
+        repeat_admin_live_clock_out.json()
+    )
+
+    assert (
+        repeat_admin_clock_out_body["id"]
+        == new_day_attendance_id
+    )
+
+    assert (
+        repeat_admin_clock_out_body["status"]
+        == "checked_out"
+    )
+
+    assert (
+        repeat_admin_clock_out_body["check_out_at"]
+        == original_admin_clock_out_at
     )
 
     # ============================================================

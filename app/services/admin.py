@@ -325,16 +325,24 @@ def admin_clock_out_attendance(
            checked_in = false
 
 
+    3. Repeated Admin Clock Out request.
+
+       If the attendance session is already checked out, the
+       existing completed attendance is returned successfully.
+
+       The existing Clock Out time is NOT overwritten.
+
+
     Validation:
 
     - Attendance must exist.
-    - Attendance must not already be completed.
+    - Already completed attendance is returned unchanged.
     - Clock Out must be after Clock In.
     - Clock Out cannot be in the future.
     - Corrected period cannot overlap another attendance session.
     - Missing historical attendance requires an explicit Clock Out.
     - Admin reason is required by schema.
-    - Every admin change is recorded in the audit log.
+    - Every actual admin attendance change is recorded in the audit log.
     """
 
     repository = AttendanceRepository(
@@ -405,11 +413,31 @@ def admin_clock_out_attendance(
         )
 
         # ----------------------------------------------------
-        # Already completed attendance must not be silently
-        # overwritten through the Clock Out endpoint.
+        # Already completed attendance
         #
-        # A separate future "edit attendance" feature can be
-        # added if Ampec later wants full historical editing.
+        # Admin Clock Out is intentionally idempotent.
+        #
+        # Example:
+        #
+        # First request:
+        #     PATCH /admin/attendance/43/clock-out
+        #     -> 200
+        #
+        # A stale UI or repeated tap sends the same Clock Out
+        # request again:
+        #
+        #     PATCH /admin/attendance/43/clock-out
+        #
+        # Previously:
+        #     -> 409 attendance_already_checked_out
+        #
+        # Now:
+        #     -> 200
+        #
+        # The already stored Clock Out time is preserved.
+        #
+        # This endpoint still does NOT edit or overwrite an
+        # existing completed attendance period.
         # ----------------------------------------------------
 
         if (
@@ -417,14 +445,74 @@ def admin_clock_out_attendance(
             == AttendanceStatus.CHECKED_OUT.value
             and attendance.check_out_at is not None
         ):
-            raise AppError(
-                409,
-                "attendance_already_checked_out",
-                (
-                    "This attendance session is "
-                    "already checked out"
-                ),
+            # ------------------------------------------------
+            # Defensive cleanup.
+            #
+            # A completed attendance should not still own an
+            # ActiveAttendance row. If malformed/legacy data
+            # contains one, remove it so employee status is
+            # immediately consistent.
+            # ------------------------------------------------
+
+            if active_link is not None:
+                repository.delete_active_link(
+                    active_link
+                )
+
+                record_event(
+                    db,
+                    event_type=(
+                        AuditEventType
+                        .ATTENDANCE_ADMIN_CLOCK_OUT
+                        .value
+                    ),
+                    context=context,
+                    actor_user_id=actor.id,
+                    actor_type="user",
+                    target_type="attendance",
+                    target_id=str(
+                        attendance.id
+                    ),
+                    metadata={
+                        "employee_user_id": (
+                            attendance.user_id
+                        ),
+                        "employee_no": (
+                            employee.employee_no
+                        ),
+                        "original_status": (
+                            attendance.status
+                        ),
+                        "new_status": (
+                            attendance.status
+                        ),
+                        "original_check_out_at": (
+                            _datetime_for_audit(
+                                attendance.check_out_at
+                            )
+                        ),
+                        "new_check_out_at": (
+                            _datetime_for_audit(
+                                attendance.check_out_at
+                            )
+                        ),
+                        "reason": payload.reason,
+                        "was_currently_active": True,
+                        "active_attendance_removed": True,
+                        "already_checked_out": True,
+                        "performed_by_admin_user_id": (
+                            actor.id
+                        ),
+                    },
+                )
+
+            db.commit()
+
+            db.refresh(
+                attendance
             )
+
+            return attendance
 
         # ----------------------------------------------------
         # Determine Clock Out time
@@ -668,6 +756,7 @@ def admin_clock_out_attendance(
                 "active_attendance_removed": (
                     active_link is not None
                 ),
+                "already_checked_out": False,
                 "performed_by_admin_user_id": (
                     actor.id
                 ),
