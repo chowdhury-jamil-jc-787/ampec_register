@@ -24,7 +24,7 @@ from __future__ import annotations
 
 from datetime import date
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.models.shift import Shift
@@ -54,22 +54,6 @@ class ShiftRepository:
             Shift,
             shift_id,
         )
-
-    def get_shift_by_code(
-        self,
-        code: str,
-    ) -> Shift | None:
-        statement = (
-            select(Shift)
-            .where(
-                Shift.code == code,
-            )
-            .limit(1)
-        )
-
-        return self.db.execute(
-            statement
-        ).scalar_one_or_none()
 
     def list_shifts(
         self,

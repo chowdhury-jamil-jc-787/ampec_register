@@ -7,6 +7,23 @@ Provides Admin-only APIs for:
 - Shift Day Override CRUD
 - Weekly Operator Roster
 
+Shift names are generated automatically from:
+
+    start_time - end_time
+
+Examples:
+
+    08:00 -> 21:00
+        8am - 9pm
+
+    09:30 -> 17:30
+        9:30am - 5:30pm
+
+    18:00 -> 02:00
+        6pm - 2am
+
+Administrators do not manually enter a Shift name or Shift code.
+
 Final weekly roster priority:
 
     Approved Leave
@@ -128,26 +145,57 @@ def create_shift_endpoint(
 
     Admin only.
 
+    The administrator supplies Start Time and End Time.
+
+    The backend automatically generates the Shift name from those
+    times.
+
     Example:
 
         POST /api/v1/admin/shifts
 
         {
-            "name": "Day Shift",
-            "code": "DAY",
             "start_time": "08:00:00",
-            "end_time": "17:00:00",
+            "end_time": "21:00:00",
             "break_minutes": 60,
             "description": "Normal production shift"
         }
+
+    Generated Shift name:
+
+        8am - 9pm
+
+    Another example:
+
+        {
+            "start_time": "09:30:00",
+            "end_time": "17:30:00",
+            "break_minutes": 30
+        }
+
+    Generated Shift name:
+
+        9:30am - 5:30pm
+
+    Shift name is not manually entered.
+
+    Shift code is no longer used.
 
     Overnight shifts are supported.
 
     Example:
 
-        18:00 -> 02:00
+        {
+            "start_time": "18:00:00",
+            "end_time": "02:00:00"
+        }
 
-    means the Shift ends on the following day.
+    Generated Shift name:
+
+        6pm - 2am
+
+    The end time being earlier than the start time means that the
+    Shift finishes on the following calendar day.
     """
 
     shift = create_shift(
@@ -200,6 +248,8 @@ def list_shifts_endpoint(
     List Shifts using ID cursor pagination.
 
     Admin only.
+
+    Each Shift contains its backend-generated name.
 
     Examples:
 
@@ -258,6 +308,9 @@ def get_shift_endpoint(
     Return one Shift.
 
     Admin only.
+
+    The returned Shift name is generated from its Start Time and End
+    Time.
     """
 
     shift = get_shift(
@@ -291,11 +344,50 @@ def update_shift_endpoint(
 
     Admin only.
 
-    A Shift may also be deactivated:
+    Shift name is not manually editable.
+
+    Whenever Start Time or End Time changes, the backend automatically
+    recalculates the Shift name from the final times.
+
+    Example:
+
+        Existing Shift:
+
+            start_time = 08:00
+            end_time   = 17:00
+            name       = 8am - 5pm
+
+        PATCH:
+
+            {
+                "end_time": "18:00:00"
+            }
+
+        Result:
+
+            start_time = 08:00
+            end_time   = 18:00
+            name       = 8am - 6pm
+
+    Start Time may also be updated independently:
+
+        {
+            "start_time": "07:30:00"
+        }
+
+    Other editable fields include:
+
+        break_minutes
+        description
+        is_active
+
+    A Shift may be deactivated:
 
         {
             "is_active": false
         }
+
+    Shift code is no longer used.
 
     Historical Shifts should normally be deactivated rather than
     permanently deleted.

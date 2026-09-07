@@ -50,7 +50,9 @@ Shift Management flow
 ---------------------
 - Employee blocked from Admin Shift Management
 - Shift create/list/detail/update/delete
-- Shift code conflict protection
+- Shift name automatically generated from Start Time / End Time
+- Shift code removed from request/response contract
+- Partial Shift time update regenerates Shift name
 - Day and overnight Shift support
 - Operator Shift Assignment creation
 - Assignment list/detail/update/delete
@@ -1982,8 +1984,8 @@ def test_shift_management_flow() -> None:
     )
 
     # ------------------------------------------------------------
-    # Use unique test identities/codes on every run so this test is
-    # safe even when the local integration database is persistent.
+    # Use unique test identities on every run so this test is safe
+    # even when the local integration database is persistent.
     # ------------------------------------------------------------
 
     unique_suffix = (
@@ -2155,12 +2157,6 @@ def test_shift_management_flow() -> None:
         "/api/v1/admin/shifts",
         headers=admin_headers,
         json={
-            "name": (
-                "Temporary Integration Shift"
-            ),
-            "code": (
-                f"TMP{unique_suffix}"
-            ),
             "start_time": "09:00:00",
             "end_time": "17:00:00",
             "break_minutes": 30,
@@ -2175,8 +2171,22 @@ def test_shift_management_flow() -> None:
         == 201
     )
 
+    temporary_shift_body = (
+        temporary_shift.json()
+    )
+
     temporary_shift_id = (
-        temporary_shift.json()["id"]
+        temporary_shift_body["id"]
+    )
+
+    assert (
+        temporary_shift_body["name"]
+        == "9am - 5pm"
+    )
+
+    assert (
+        "code"
+        not in temporary_shift_body
     )
 
     # ============================================================
@@ -2211,20 +2221,21 @@ def test_shift_management_flow() -> None:
 
     # ============================================================
     # Create Day Shift
+    #
+    # Admin sends only the time/configuration fields.
+    #
+    # The backend automatically generates:
+    #
+    #     08:00 -> 17:00
+    #     8am - 5pm
+    #
+    # Shift code is no longer part of the API contract.
     # ============================================================
-
-    day_shift_code = (
-        f"DAY{unique_suffix}"
-    )
 
     create_day_shift = client.post(
         "/api/v1/admin/shifts",
         headers=admin_headers,
         json={
-            "name": (
-                "Integration Day Shift"
-            ),
-            "code": day_shift_code,
             "start_time": "08:00:00",
             "end_time": "17:00:00",
             "break_minutes": 60,
@@ -2248,8 +2259,13 @@ def test_shift_management_flow() -> None:
     )
 
     assert (
-        day_shift_body["code"]
-        == day_shift_code.upper()
+        day_shift_body["name"]
+        == "8am - 5pm"
+    )
+
+    assert (
+        "code"
+        not in day_shift_body
     )
 
     assert (
@@ -2269,20 +2285,20 @@ def test_shift_management_flow() -> None:
 
     # ============================================================
     # Create Overnight Night Shift
+    #
+    # An end time earlier than the start time means the Shift ends
+    # on the following calendar day.
+    #
+    # The backend automatically generates:
+    #
+    #     18:00 -> 02:00
+    #     6pm - 2am
     # ============================================================
-
-    night_shift_code = (
-        f"NIGHT{unique_suffix}"
-    )
 
     create_night_shift = client.post(
         "/api/v1/admin/shifts",
         headers=admin_headers,
         json={
-            "name": (
-                "Integration Night Shift"
-            ),
-            "code": night_shift_code,
             "start_time": "18:00:00",
             "end_time": "02:00:00",
             "break_minutes": 30,
@@ -2306,6 +2322,16 @@ def test_shift_management_flow() -> None:
     )
 
     assert (
+        night_shift_body["name"]
+        == "6pm - 2am"
+    )
+
+    assert (
+        "code"
+        not in night_shift_body
+    )
+
+    assert (
         night_shift_body["start_time"]
         == "18:00:00"
     )
@@ -2313,29 +2339,6 @@ def test_shift_management_flow() -> None:
     assert (
         night_shift_body["end_time"]
         == "02:00:00"
-    )
-
-    # ============================================================
-    # Duplicate Shift Code Must Be Rejected
-    # ============================================================
-
-    duplicate_shift = client.post(
-        "/api/v1/admin/shifts",
-        headers=admin_headers,
-        json={
-            "name": (
-                "Duplicate Integration Shift"
-            ),
-            "code": day_shift_code,
-            "start_time": "07:00:00",
-            "end_time": "15:00:00",
-            "break_minutes": 30,
-        },
-    )
-
-    assert (
-        duplicate_shift.status_code
-        == 409
     )
 
     # ============================================================
@@ -2399,8 +2402,24 @@ def test_shift_management_flow() -> None:
         == day_shift_id
     )
 
+    assert (
+        day_shift_detail.json()["name"]
+        == "8am - 5pm"
+    )
+
+    assert (
+        "code"
+        not in day_shift_detail.json()
+    )
+
     # ============================================================
     # Update Shift
+    #
+    # Change End Time only. The backend must preserve Start Time
+    # and automatically regenerate:
+    #
+    #     08:00 -> 18:00
+    #     8am - 6pm
     # ============================================================
 
     update_day_shift = client.patch(
@@ -2410,9 +2429,7 @@ def test_shift_management_flow() -> None:
         ),
         headers=admin_headers,
         json={
-            "name": (
-                "Integration Day Shift Updated"
-            ),
+            "end_time": "18:00:00",
             "break_minutes": 45,
         },
     )
@@ -2422,13 +2439,32 @@ def test_shift_management_flow() -> None:
         == 200
     )
 
-    assert (
-        update_day_shift.json()["name"]
-        == "Integration Day Shift Updated"
+    updated_day_shift_body = (
+        update_day_shift.json()
     )
 
     assert (
-        update_day_shift.json()[
+        updated_day_shift_body["name"]
+        == "8am - 6pm"
+    )
+
+    assert (
+        "code"
+        not in updated_day_shift_body
+    )
+
+    assert (
+        updated_day_shift_body["start_time"]
+        == "08:00:00"
+    )
+
+    assert (
+        updated_day_shift_body["end_time"]
+        == "18:00:00"
+    )
+
+    assert (
+        updated_day_shift_body[
             "break_minutes"
         ]
         == 45
@@ -2664,6 +2700,27 @@ def test_shift_management_flow() -> None:
 
     assert (
         normal_days[
+            "2099-09-07"
+        ]["shift_name"]
+        == "8am - 6pm"
+    )
+
+    assert (
+        normal_days[
+            "2099-09-07"
+        ]["start_time"]
+        == "08:00:00"
+    )
+
+    assert (
+        normal_days[
+            "2099-09-07"
+        ]["end_time"]
+        == "18:00:00"
+    )
+
+    assert (
+        normal_days[
             "2099-09-12"
         ]["status"]
         == "off"
@@ -2847,7 +2904,7 @@ def test_shift_management_flow() -> None:
         changed_shift_days[
             "2099-09-09"
         ]["shift_name"]
-        == "Integration Night Shift"
+        == "6pm - 2am"
     )
 
     assert (
@@ -2898,6 +2955,13 @@ def test_shift_management_flow() -> None:
             "2099-09-09"
         ]["shift_id"]
         == day_shift_id
+    )
+
+    assert (
+        reset_days[
+            "2099-09-09"
+        ]["shift_name"]
+        == "8am - 6pm"
     )
 
     assert (

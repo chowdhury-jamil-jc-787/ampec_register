@@ -34,7 +34,7 @@ roster as additional information later.
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, time, timedelta
 from zoneinfo import ZoneInfo
 
 from sqlalchemy.exc import IntegrityError
@@ -113,6 +113,81 @@ def _plain_enum_value(
 
     return str(
         enum_value
+    )
+
+
+def _format_shift_time(
+    value: time,
+) -> str:
+    """Return a compact 12-hour Shift time label.
+
+    Examples:
+
+        08:00:00 -> 8am
+        09:30:00 -> 9:30am
+        12:00:00 -> 12pm
+        18:00:00 -> 6pm
+        21:00:00 -> 9pm
+        02:00:00 -> 2am
+    """
+
+    hour_12 = (
+        value.hour % 12
+        or 12
+    )
+
+    suffix = (
+        "am"
+        if value.hour < 12
+        else "pm"
+    )
+
+    if value.second:
+        return (
+            f"{hour_12}:"
+            f"{value.minute:02d}:"
+            f"{value.second:02d}"
+            f"{suffix}"
+        )
+
+    if value.minute:
+        return (
+            f"{hour_12}:"
+            f"{value.minute:02d}"
+            f"{suffix}"
+        )
+
+    return (
+        f"{hour_12}"
+        f"{suffix}"
+    )
+
+
+def _generate_shift_name(
+    *,
+    start_time: time,
+    end_time: time,
+) -> str:
+    """Generate the Shift name from Start Time and End Time.
+
+    The administrator does not manually enter a Shift name.
+
+    Examples:
+
+        08:00 -> 21:00
+            8am - 9pm
+
+        09:30 -> 17:30
+            9:30am - 5:30pm
+
+        18:00 -> 02:00
+            6pm - 2am
+    """
+
+    return (
+        f"{_format_shift_time(start_time)}"
+        " - "
+        f"{_format_shift_time(end_time)}"
     )
 
 
@@ -429,29 +504,40 @@ def create_shift(
     actor: User,
     context: AuditContext,
 ) -> Shift:
+    """Create a Shift with an automatically generated name.
+
+    The administrator supplies only the Shift times and optional
+    configuration.
+
+    Example:
+
+        start_time = 08:00
+        end_time   = 21:00
+
+    Stored/displayed name:
+
+        8am - 9pm
+
+    Shift code is no longer part of Shift Management.
+    """
+
     repository = ShiftRepository(
         db
     )
 
-    existing = (
-        repository.get_shift_by_code(
-            payload.code
+    generated_name = (
+        _generate_shift_name(
+            start_time=(
+                payload.start_time
+            ),
+            end_time=(
+                payload.end_time
+            ),
         )
     )
 
-    if existing is not None:
-        raise AppError(
-            409,
-            "shift_code_conflict",
-            (
-                "A shift with this code "
-                "already exists"
-            ),
-        )
-
     shift = Shift(
-        name=payload.name,
-        code=payload.code,
+        name=generated_name,
         start_time=payload.start_time,
         end_time=payload.end_time,
         break_minutes=(
@@ -482,7 +568,6 @@ def create_shift(
             target_id=shift.id,
             metadata={
                 "name": shift.name,
-                "code": shift.code,
                 "start_time": (
                     shift.start_time
                     .isoformat()
@@ -493,6 +578,9 @@ def create_shift(
                 ),
                 "break_minutes": (
                     shift.break_minutes
+                ),
+                "description": (
+                    shift.description
                 ),
             },
         )
@@ -535,6 +623,29 @@ def update_shift(
     actor: User,
     context: AuditContext,
 ) -> Shift:
+    """Partially update a Shift.
+
+    Shift name is always derived from the final Start Time and End
+    Time. The frontend cannot directly edit the name.
+
+    Example:
+
+        Existing:
+            start_time = 08:00
+            end_time   = 17:00
+            name       = 8am - 5pm
+
+        PATCH:
+            {
+                "end_time": "18:00:00"
+            }
+
+        Result:
+            name = 8am - 6pm
+
+    Shift code is no longer part of Shift Management.
+    """
+
     repository = ShiftRepository(
         db
     )
@@ -555,7 +666,6 @@ def update_shift(
 
     original = {
         "name": shift.name,
-        "code": shift.code,
         "start_time": (
             shift.start_time
             .isoformat()
@@ -575,74 +685,63 @@ def update_shift(
         ),
     }
 
-    if "code" in payload.model_fields_set:
-        if payload.code is None:
-            raise AppError(
-                422,
-                "shift_code_required",
-                "Shift code cannot be empty",
-            )
-
-        existing = (
-            repository.get_shift_by_code(
-                payload.code
-            )
-        )
-
+    final_start_time = (
+        payload.start_time
         if (
-            existing is not None
-            and existing.id != shift.id
-        ):
-            raise AppError(
-                409,
-                "shift_code_conflict",
-                (
-                    "A shift with this code "
-                    "already exists"
-                ),
-            )
+            "start_time"
+            in payload.model_fields_set
+        )
+        else shift.start_time
+    )
 
-        shift.code = payload.code
-
-    if "name" in payload.model_fields_set:
-        if payload.name is None:
-            raise AppError(
-                422,
-                "shift_name_required",
-                "Shift name cannot be empty",
-            )
-
-        shift.name = payload.name
-
-    if (
-        "start_time"
-        in payload.model_fields_set
-    ):
-        if payload.start_time is None:
-            raise AppError(
-                422,
-                "shift_start_time_required",
-                "Shift start time is required",
-            )
-
-        shift.start_time = (
-            payload.start_time
+    if final_start_time is None:
+        raise AppError(
+            422,
+            "shift_start_time_required",
+            "Shift start time is required",
         )
 
-    if (
-        "end_time"
-        in payload.model_fields_set
-    ):
-        if payload.end_time is None:
-            raise AppError(
-                422,
-                "shift_end_time_required",
-                "Shift end time is required",
-            )
-
-        shift.end_time = (
-            payload.end_time
+    final_end_time = (
+        payload.end_time
+        if (
+            "end_time"
+            in payload.model_fields_set
         )
+        else shift.end_time
+    )
+
+    if final_end_time is None:
+        raise AppError(
+            422,
+            "shift_end_time_required",
+            "Shift end time is required",
+        )
+
+    shift.start_time = (
+        final_start_time
+    )
+
+    shift.end_time = (
+        final_end_time
+    )
+
+    # ------------------------------------------------------------
+    # Name is never manually edited.
+    #
+    # Always recalculate it from the final times so even an older
+    # legacy Shift becomes consistent the next time Admin edits it.
+    # ------------------------------------------------------------
+
+    shift.name = (
+        _generate_shift_name(
+            start_time=(
+                final_start_time
+            ),
+            end_time=(
+                final_end_time
+            ),
+        )
+    )
 
     if (
         "break_minutes"
@@ -718,7 +817,6 @@ def update_shift(
                 "before": original,
                 "after": {
                     "name": shift.name,
-                    "code": shift.code,
                     "start_time": (
                         shift.start_time
                         .isoformat()
@@ -813,7 +911,6 @@ def delete_shift(
 
     metadata = {
         "name": shift.name,
-        "code": shift.code,
         "start_time": (
             shift.start_time.isoformat()
         ),

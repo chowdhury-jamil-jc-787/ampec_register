@@ -8,6 +8,24 @@ Contains request/response contracts for:
 - Weekly operator roster
 
 The backend remains the source of truth for final roster status.
+
+Shift names are generated automatically by the backend from:
+
+    start_time - end_time
+
+Examples:
+
+    08:00 -> 21:00
+        8am - 9pm
+
+    09:30 -> 17:30
+        9:30am - 5:30pm
+
+    18:00 -> 02:00
+        6pm - 2am
+
+Administrators do not manually enter a shift name or shift code.
+
 Approved Leave is merged into the weekly roster later by the service
 layer.
 """
@@ -30,15 +48,27 @@ from app.schemas.common import APIModel
 
 
 class ShiftCreateRequest(APIModel):
-    name: str = Field(
-        min_length=1,
-        max_length=100,
-    )
+    """
+    Create a Shift.
 
-    code: str = Field(
-        min_length=1,
-        max_length=50,
-    )
+    The administrator supplies the Shift times.
+
+    The backend automatically generates the Shift name from:
+
+        start_time
+        end_time
+
+    Example:
+
+        start_time = 08:00
+        end_time   = 21:00
+
+    Generated name:
+
+        8am - 9pm
+
+    Shift name and Shift code are not entered by the frontend.
+    """
 
     start_time: time
 
@@ -55,29 +85,6 @@ class ShiftCreateRequest(APIModel):
         max_length=5000,
     )
 
-    @field_validator("name", "code")
-    @classmethod
-    def strip_required_text(
-        cls,
-        value: str,
-    ) -> str:
-        value = value.strip()
-
-        if not value:
-            raise ValueError(
-                "Value cannot be empty."
-            )
-
-        return value
-
-    @field_validator("code")
-    @classmethod
-    def normalize_code(
-        cls,
-        value: str,
-    ) -> str:
-        return value.strip().upper()
-
     @field_validator("description")
     @classmethod
     def strip_optional_description(
@@ -93,17 +100,34 @@ class ShiftCreateRequest(APIModel):
 
 
 class ShiftUpdateRequest(APIModel):
-    name: str | None = Field(
-        default=None,
-        min_length=1,
-        max_length=100,
-    )
+    """
+    Partially update a Shift.
 
-    code: str | None = Field(
-        default=None,
-        min_length=1,
-        max_length=50,
-    )
+    Shift name is not editable directly.
+
+    If either:
+
+        start_time
+        end_time
+
+    changes, the service layer recalculates the Shift name using the
+    final Start Time and End Time.
+
+    Example:
+
+        Existing:
+            8am - 5pm
+
+        PATCH:
+            {
+                "end_time": "18:00:00"
+            }
+
+        Result:
+            8am - 6pm
+
+    Shift code is no longer part of the API.
+    """
 
     start_time: time | None = None
 
@@ -122,42 +146,6 @@ class ShiftUpdateRequest(APIModel):
 
     is_active: bool | None = None
 
-    @field_validator("name")
-    @classmethod
-    def strip_optional_name(
-        cls,
-        value: str | None,
-    ) -> str | None:
-        if value is None:
-            return None
-
-        value = value.strip()
-
-        if not value:
-            raise ValueError(
-                "Shift name cannot be empty."
-            )
-
-        return value
-
-    @field_validator("code")
-    @classmethod
-    def normalize_optional_code(
-        cls,
-        value: str | None,
-    ) -> str | None:
-        if value is None:
-            return None
-
-        value = value.strip()
-
-        if not value:
-            raise ValueError(
-                "Shift code cannot be empty."
-            )
-
-        return value.upper()
-
     @field_validator("description")
     @classmethod
     def strip_optional_update_description(
@@ -173,10 +161,18 @@ class ShiftUpdateRequest(APIModel):
 
 
 class ShiftPublic(APIModel):
+    """
+    Public Shift representation.
+
+    name is generated automatically by the backend.
+
+    Shift code is intentionally not exposed because the application
+    no longer uses Shift codes.
+    """
+
     id: int
 
     name: str
-    code: str
 
     start_time: time
     end_time: time
