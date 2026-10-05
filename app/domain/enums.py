@@ -13,6 +13,70 @@ class UserRole(StrEnum):
     EMPLOYEE = "employee"
 
 
+class PermissionCode(StrEnum):
+    # ============================================================
+    # Dashboard
+    # ============================================================
+
+    DASHBOARD_VIEW = "dashboard.view"
+
+    # ============================================================
+    # User Management
+    # ============================================================
+
+    USERS_VIEW = "users.view"
+    USERS_CREATE = "users.create"
+    USERS_EDIT = "users.edit"
+    USERS_DELETE = "users.delete"
+
+    # ============================================================
+    # Attendance
+    # ============================================================
+
+    ATTENDANCE_VIEW = "attendance.view"
+    ATTENDANCE_MANAGE = "attendance.manage"
+    ATTENDANCE_CLOCK_OUT = "attendance.clock_out"
+
+    # ============================================================
+    # Guest Management
+    # ============================================================
+
+    GUESTS_VIEW = "guests.view"
+    GUESTS_EDIT = "guests.edit"
+    GUESTS_DELETE = "guests.delete"
+
+    # ============================================================
+    # Leave Management
+    # ============================================================
+
+    LEAVE_VIEW = "leave.view"
+    LEAVE_MANAGE = "leave.manage"
+    LEAVE_APPROVE = "leave.approve"
+    LEAVE_REJECT = "leave.reject"
+
+    # ============================================================
+    # Shift Management
+    # ============================================================
+
+    SHIFTS_VIEW = "shifts.view"
+    SHIFTS_MANAGE = "shifts.manage"
+
+    SHIFT_ASSIGNMENTS_VIEW = "shift_assignments.view"
+    SHIFT_ASSIGNMENTS_MANAGE = "shift_assignments.manage"
+
+    SHIFT_OVERRIDES_VIEW = "shift_overrides.view"
+    SHIFT_OVERRIDES_MANAGE = "shift_overrides.manage"
+
+    SHIFT_ROSTER_VIEW = "shift_roster.view"
+
+    # ============================================================
+    # Permission Management
+    # ============================================================
+
+    PERMISSIONS_VIEW = "permissions.view"
+    PERMISSIONS_MANAGE = "permissions.manage"
+
+
 class AttendanceStatus(StrEnum):
     CHECKED_IN = "checked_in"
     CHECKED_OUT = "checked_out"
@@ -57,3 +121,6 @@ class AuditEventType(StrEnum):
     GUEST_REGISTERED = "guest.registered"
     GUEST_CHECK_IN = "guest.check_in"
     GUEST_CHECK_OUT = "guest.check_out"
+
+    # Role permission configuration was changed by an administrator.
+    ROLE_PERMISSIONS_UPDATED = "role_permissions.updated"

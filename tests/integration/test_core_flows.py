@@ -73,13 +73,17 @@ Shift Management flow
 
 Admin Guest Management flow
 ---------------------------
+- Admin can view/edit/delete guests
+- Operator with guests.view permission can view guests
+- Operator cannot edit/delete guests without guests.edit/guests.delete
+- access_page=admin does not grant backend edit/delete permission
+- Employee cannot view/edit/delete guests
 - Admin can edit guest name
 - Admin can edit company/reason/host
 - Partial PATCH preserves unchanged fields
 - PATCH trims editable text fields
 - Invalid guest update returns 422
 - Unknown guest update returns 404
-- Employee cannot edit/delete guest
 - Unauthenticated user cannot edit/delete guest
 - Admin can delete guest
 - Deleted guest disappears from Admin Guest listing
@@ -101,6 +105,7 @@ from app.db.base import Base
 from app.db.session import SessionLocal, engine
 from app.main import app
 from app.models.attendance import Attendance
+from app.models.permission import Permission, RolePermission
 from app.models.user import User
 
 
@@ -3563,12 +3568,20 @@ def test_admin_guest_edit_delete_flow() -> None:
         f"guest-employee-{unique_suffix}"
     )
 
+    operator_username = (
+        f"guest-operator-{unique_suffix}"
+    )
+
     admin_password = (
         "Guest-integration-admin-123"
     )
 
     employee_password = (
         "Guest-integration-employee-123"
+    )
+
+    operator_password = (
+        "Guest-integration-operator-123"
     )
 
     with SessionLocal() as db:
@@ -3611,6 +3624,80 @@ def test_admin_guest_edit_delete_flow() -> None:
                 is_active=True,
             )
         )
+
+        # --------------------------------------------------------
+        # Operator intentionally uses access_page=admin.
+        #
+        # This verifies that access_page controls frontend/page
+        # experience only and does NOT grant backend permissions.
+        # The operator receives only guests.view below.
+        # --------------------------------------------------------
+
+        db.add(
+            User(
+                employee_no=(
+                    f"GUEST-OP-{unique_suffix}"
+                ),
+                username=operator_username,
+                full_name=(
+                    "Guest Management Operator"
+                ),
+                department="Reception",
+                position="Operator",
+                access_page="admin",
+                password_hash=hash_password(
+                    operator_password
+                ),
+                role="operator",
+                is_active=True,
+            )
+        )
+
+        # --------------------------------------------------------
+        # SQLite integration tests use Base.metadata.create_all(),
+        # so Alembic seed data is not automatically inserted.
+        # Ensure the guests.view permission exists and map it to
+        # the operator role for this permission integration test.
+        # --------------------------------------------------------
+
+        guests_view_permission = (
+            db.query(Permission)
+            .filter(
+                Permission.code == "guests.view"
+            )
+            .first()
+        )
+
+        if guests_view_permission is None:
+            guests_view_permission = Permission(
+                code="guests.view",
+                name="View Guests",
+                description=(
+                    "View guest activity and guest visit records."
+                ),
+            )
+            db.add(guests_view_permission)
+            db.flush()
+
+        operator_guest_view = (
+            db.query(RolePermission)
+            .filter(
+                RolePermission.role == "operator",
+                RolePermission.permission_id
+                == guests_view_permission.id,
+            )
+            .first()
+        )
+
+        if operator_guest_view is None:
+            db.add(
+                RolePermission(
+                    role="operator",
+                    permission_id=(
+                        guests_view_permission.id
+                    ),
+                )
+            )
 
         db.commit()
 
@@ -3663,6 +3750,30 @@ def test_admin_guest_edit_delete_flow() -> None:
         "Authorization": (
             f"Bearer "
             f"{employee_login.json()['access_token']}"
+        )
+    }
+
+    # ============================================================
+    # Operator Login
+    # ============================================================
+
+    operator_login = client.post(
+        "/api/v1/auth/login",
+        json={
+            "username": operator_username,
+            "password": operator_password,
+        },
+    )
+
+    assert (
+        operator_login.status_code
+        == 200
+    )
+
+    operator_headers = {
+        "Authorization": (
+            f"Bearer "
+            f"{operator_login.json()['access_token']}"
         )
     }
 
@@ -4026,6 +4137,60 @@ def test_admin_guest_edit_delete_flow() -> None:
     )
 
     # ============================================================
+    # Operator With guests.view Can View Guest Monitoring
+    # ============================================================
+
+    operator_guest_list = client.get(
+        (
+            "/api/v1/admin/guests"
+            "?limit=100"
+        ),
+        headers=operator_headers,
+    )
+
+    assert (
+        operator_guest_list.status_code
+        == 200
+    )
+
+    operator_guest_ids = {
+        item["id"]
+        for item
+        in operator_guest_list.json()[
+            "items"
+        ]
+    }
+
+    assert (
+        guest_one_id
+        in operator_guest_ids
+    )
+
+    assert (
+        guest_two_id
+        in operator_guest_ids
+    )
+
+    assert (
+        guest_three_id
+        in operator_guest_ids
+    )
+
+    # ============================================================
+    # Employee Without guests.view Cannot View Guest Monitoring
+    # ============================================================
+
+    employee_guest_list = client.get(
+        "/api/v1/admin/guests",
+        headers=employee_headers,
+    )
+
+    assert (
+        employee_guest_list.status_code
+        == 403
+    )
+
+    # ============================================================
     # Admin Can Partially Update Guest Name
     # ============================================================
 
@@ -4377,7 +4542,48 @@ def test_admin_guest_edit_delete_flow() -> None:
     )
 
     # ============================================================
-    # Authenticated Non-Admin Cannot Edit Guest
+    # Operator With access_page=admin Still Cannot Edit Guest
+    # Without guests.edit Permission
+    # ============================================================
+
+    operator_update = client.patch(
+        (
+            "/api/v1/admin/guests/"
+            f"{guest_one_id}"
+        ),
+        headers=operator_headers,
+        json={
+            "full_name": (
+                "Operator Edit Attempt"
+            ),
+        },
+    )
+
+    assert (
+        operator_update.status_code
+        == 403
+    )
+
+    # ============================================================
+    # Operator With access_page=admin Still Cannot Delete Guest
+    # Without guests.delete Permission
+    # ============================================================
+
+    operator_delete = client.delete(
+        (
+            "/api/v1/admin/guests/"
+            f"{guest_two_id}"
+        ),
+        headers=operator_headers,
+    )
+
+    assert (
+        operator_delete.status_code
+        == 403
+    )
+
+    # ============================================================
+    # Employee Without Guest Permissions Cannot Edit Guest
     # ============================================================
 
     employee_update = client.patch(
@@ -4399,7 +4605,7 @@ def test_admin_guest_edit_delete_flow() -> None:
     )
 
     # ============================================================
-    # Authenticated Non-Admin Cannot Delete Guest
+    # Employee Without Guest Permissions Cannot Delete Guest
     # ============================================================
 
     employee_delete = client.delete(
