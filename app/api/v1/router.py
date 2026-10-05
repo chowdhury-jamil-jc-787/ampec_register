@@ -9,6 +9,7 @@ from app.api.v1.endpoints import (
     auth,
     guests,
     leave_requests,
+    permissions,
     shifts,
 )
 
@@ -90,6 +91,17 @@ router.include_router(
     shifts.router,
     prefix="/admin",
     tags=["Admin Shift Management"],
+)
+
+
+# ============================================================
+# Permission Management - Administrator
+# ============================================================
+
+router.include_router(
+    permissions.router,
+    prefix="/admin",
+    tags=["Admin Permission Management"],
 )
 
 

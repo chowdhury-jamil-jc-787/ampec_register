@@ -2,6 +2,8 @@
 
 from datetime import datetime
 
+from pydantic import Field
+
 from app.schemas.common import APIModel
 
 
@@ -23,6 +25,10 @@ class UserPublic(APIModel):
     access_page: str
 
     role: str
+
+    permissions: list[str] = Field(
+        default_factory=list
+    )
 
     is_active: bool
 

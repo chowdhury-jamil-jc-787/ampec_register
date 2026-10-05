@@ -92,6 +92,47 @@ Admin Guest Management flow
 - Existing Admin Guest status filtering remains working
 - Existing Admin Guest cursor pagination remains working
 - Guest status remains system controlled
+
+Admin User Management RBAC flow
+-------------------------------
+- Admin can view/create/edit users
+- Operator has no user-management permissions by default
+- Employee has no user-management permissions
+- access_page=admin does not grant backend user-management permissions
+
+Admin Leave Management RBAC flow
+--------------------------------
+- Admin can view/approve/reject Leave Requests
+- Operator with leave.view can view Leave Requests
+- Operator cannot approve/reject without leave.approve/leave.reject
+- Employee cannot use administrative Leave Management
+- access_page=admin does not grant approve/reject permission
+
+Admin Shift Management RBAC flow
+--------------------------------
+- Admin can manage Shift Management
+- Operator with Shift read permissions can view Shifts, Assignments, Overrides and Roster
+- Operator cannot create/update/delete without the matching manage permission
+- Employee cannot use administrative Shift Management
+- access_page=admin does not grant Shift manage permissions
+
+Admin Dashboard / Leave Calendar RBAC flow
+------------------------------------------
+- Admin can view Dashboard and Leave Calendar
+- Operator with dashboard.view can view Dashboard
+- Operator with leave.view can view Leave Calendar
+- Employee cannot view Dashboard or Leave Calendar
+- access_page=admin does not grant Dashboard or Leave Calendar access
+
+Authentication Permission Response flow
+---------------------------------------
+- Login returns user.permissions
+- Refresh returns user.permissions
+- /auth/me returns permissions
+- Admin receives every PermissionCode value
+- Operator receives only role-assigned permissions
+- Employee receives an empty permission list in the initial role mapping
+- access_page does not affect permissions
 """
 
 from datetime import UTC, datetime, timedelta
@@ -921,6 +962,1555 @@ def test_employee_and_guest_core_flow() -> None:
         list,
     )
 
+
+
+
+def test_auth_permission_responses() -> None:
+    # ============================================================
+    # Database Setup
+    # ============================================================
+
+    Base.metadata.create_all(
+        engine
+    )
+
+    unique_suffix = (
+        datetime.now(UTC)
+        .strftime("%Y%m%d%H%M%S%f")
+    )
+
+    admin_username = (
+        f"auth-perm-admin-{unique_suffix}"
+    )
+
+    operator_username = (
+        f"auth-perm-operator-{unique_suffix}"
+    )
+
+    employee_username = (
+        f"auth-perm-employee-{unique_suffix}"
+    )
+
+    admin_password = (
+        "Auth-perm-admin-123"
+    )
+
+    operator_password = (
+        "Auth-perm-operator-123"
+    )
+
+    employee_password = (
+        "Auth-perm-employee-123"
+    )
+
+    with SessionLocal() as db:
+        admin = User(
+            employee_no=(
+                f"AUTH-PERM-A-{unique_suffix}"
+            ),
+            username=admin_username,
+            full_name=(
+                "Auth Permission Admin"
+            ),
+            department="Management",
+            position="Administrator",
+            access_page="employee",
+            password_hash=hash_password(
+                admin_password
+            ),
+            role="admin",
+            is_active=True,
+        )
+
+        # access_page=admin is intentional. It must not grant
+        # permissions that are absent from the operator role.
+        operator = User(
+            employee_no=(
+                f"AUTH-PERM-O-{unique_suffix}"
+            ),
+            username=operator_username,
+            full_name=(
+                "Auth Permission Operator"
+            ),
+            department="Operations",
+            position="Operator",
+            access_page="admin",
+            password_hash=hash_password(
+                operator_password
+            ),
+            role="operator",
+            is_active=True,
+        )
+
+        employee = User(
+            employee_no=(
+                f"AUTH-PERM-E-{unique_suffix}"
+            ),
+            username=employee_username,
+            full_name=(
+                "Auth Permission Employee"
+            ),
+            department="Production",
+            position="Technician",
+            access_page="employee",
+            password_hash=hash_password(
+                employee_password
+            ),
+            role="employee",
+            is_active=True,
+        )
+
+        db.add(admin)
+        db.add(operator)
+        db.add(employee)
+        db.flush()
+
+        permission_definitions = {
+            "dashboard.view": (
+                "View Dashboard",
+                "View the administrator dashboard.",
+            ),
+            "attendance.view": (
+                "View Attendance",
+                "View administrative attendance monitoring records.",
+            ),
+            "leave.view": (
+                "View Leave Management",
+                "View administrative Leave Management records.",
+            ),
+        }
+
+        permissions_by_code = {}
+
+        for code, (
+            name,
+            description,
+        ) in permission_definitions.items():
+            permission = (
+                db.query(Permission)
+                .filter(
+                    Permission.code == code
+                )
+                .first()
+            )
+
+            if permission is None:
+                permission = Permission(
+                    code=code,
+                    name=name,
+                    description=description,
+                )
+                db.add(permission)
+                db.flush()
+
+            permissions_by_code[code] = permission
+
+        permission_ids = {
+            permission.id
+            for permission
+            in permissions_by_code.values()
+        }
+
+        (
+            db.query(RolePermission)
+            .filter(
+                RolePermission.role.in_(
+                    {
+                        "operator",
+                        "employee",
+                    }
+                ),
+                RolePermission.permission_id.in_(
+                    permission_ids
+                ),
+            )
+            .delete(
+                synchronize_session=False
+            )
+        )
+
+        # Operator receives only two permissions.
+        for code in {
+            "dashboard.view",
+            "attendance.view",
+        }:
+            db.add(
+                RolePermission(
+                    role="operator",
+                    permission_id=(
+                        permissions_by_code[
+                            code
+                        ].id
+                    ),
+                )
+            )
+
+        # Employee intentionally receives no administrative
+        # permissions in the initial RBAC model.
+
+        db.commit()
+
+    client = TestClient(
+        app
+    )
+
+    # ============================================================
+    # Login Responses
+    # ============================================================
+
+    admin_login = client.post(
+        "/api/v1/auth/login",
+        json={
+            "username": admin_username,
+            "password": admin_password,
+        },
+    )
+
+    assert (
+        admin_login.status_code
+        == 200
+    )
+
+    admin_login_body = (
+        admin_login.json()
+    )
+
+    assert (
+        "permissions"
+        in admin_login_body["user"]
+    )
+
+    # Admin uses the backend hard-role bypass, so every known
+    # PermissionCode must be present even if role_permissions rows
+    # are incomplete.
+    expected_admin_permissions = {
+        "dashboard.view",
+        "users.view",
+        "users.create",
+        "users.edit",
+        "users.delete",
+        "attendance.view",
+        "attendance.manage",
+        "attendance.clock_out",
+        "guests.view",
+        "guests.edit",
+        "guests.delete",
+        "leave.view",
+        "leave.manage",
+        "leave.approve",
+        "leave.reject",
+        "shifts.view",
+        "shifts.manage",
+        "shift_assignments.view",
+        "shift_assignments.manage",
+        "shift_overrides.view",
+        "shift_overrides.manage",
+        "shift_roster.view",
+        "permissions.view",
+        "permissions.manage",
+    }
+
+    assert (
+        set(
+            admin_login_body[
+                "user"
+            ]["permissions"]
+        )
+        == expected_admin_permissions
+    )
+
+    admin_headers = {
+        "Authorization": (
+            f"Bearer "
+            f"{admin_login_body['access_token']}"
+        )
+    }
+
+    operator_login = client.post(
+        "/api/v1/auth/login",
+        json={
+            "username": operator_username,
+            "password": operator_password,
+        },
+    )
+
+    assert (
+        operator_login.status_code
+        == 200
+    )
+
+    operator_login_body = (
+        operator_login.json()
+    )
+
+    assert (
+        set(
+            operator_login_body[
+                "user"
+            ]["permissions"]
+        )
+        == {
+            "attendance.view",
+            "dashboard.view",
+        }
+    )
+
+    assert (
+        operator_login_body[
+            "user"
+        ]["access_page"]
+        == "admin"
+    )
+
+    operator_headers = {
+        "Authorization": (
+            f"Bearer "
+            f"{operator_login_body['access_token']}"
+        )
+    }
+
+    employee_login = client.post(
+        "/api/v1/auth/login",
+        json={
+            "username": employee_username,
+            "password": employee_password,
+        },
+    )
+
+    assert (
+        employee_login.status_code
+        == 200
+    )
+
+    employee_login_body = (
+        employee_login.json()
+    )
+
+    assert (
+        employee_login_body[
+            "user"
+        ]["permissions"]
+        == []
+    )
+
+    employee_headers = {
+        "Authorization": (
+            f"Bearer "
+            f"{employee_login_body['access_token']}"
+        )
+    }
+
+    # ============================================================
+    # /auth/me Uses The Same Permission Contract
+    # ============================================================
+
+    admin_me = client.get(
+        "/api/v1/auth/me",
+        headers=admin_headers,
+    )
+
+    assert (
+        admin_me.status_code
+        == 200
+    )
+
+    assert (
+        set(
+            admin_me.json()[
+                "permissions"
+            ]
+        )
+        == expected_admin_permissions
+    )
+
+    operator_me = client.get(
+        "/api/v1/auth/me",
+        headers=operator_headers,
+    )
+
+    assert (
+        operator_me.status_code
+        == 200
+    )
+
+    assert (
+        set(
+            operator_me.json()[
+                "permissions"
+            ]
+        )
+        == {
+            "attendance.view",
+            "dashboard.view",
+        }
+    )
+
+    assert (
+        operator_me.json()[
+            "access_page"
+        ]
+        == "admin"
+    )
+
+    employee_me = client.get(
+        "/api/v1/auth/me",
+        headers=employee_headers,
+    )
+
+    assert (
+        employee_me.status_code
+        == 200
+    )
+
+    assert (
+        employee_me.json()[
+            "permissions"
+        ]
+        == []
+    )
+
+    # ============================================================
+    # Refresh Response Also Returns Current Role Permissions
+    # ============================================================
+
+    operator_refresh = client.post(
+        "/api/v1/auth/refresh",
+        json={
+            "refresh_token": (
+                operator_login_body[
+                    "refresh_token"
+                ]
+            ),
+        },
+    )
+
+    assert (
+        operator_refresh.status_code
+        == 200
+    )
+
+    assert (
+        set(
+            operator_refresh.json()[
+                "user"
+            ]["permissions"]
+        )
+        == {
+            "attendance.view",
+            "dashboard.view",
+        }
+    )
+
+def test_admin_user_management_permissions() -> None:
+    # ============================================================
+    # Database Setup
+    # ============================================================
+
+    Base.metadata.create_all(
+        engine
+    )
+
+    unique_suffix = (
+        datetime.now(UTC)
+        .strftime("%Y%m%d%H%M%S%f")
+    )
+
+    admin_username = (
+        f"user-rbac-admin-{unique_suffix}"
+    )
+
+    operator_username = (
+        f"user-rbac-operator-{unique_suffix}"
+    )
+
+    employee_username = (
+        f"user-rbac-employee-{unique_suffix}"
+    )
+
+    admin_password = (
+        "User-rbac-admin-123"
+    )
+
+    operator_password = (
+        "User-rbac-operator-123"
+    )
+
+    employee_password = (
+        "User-rbac-employee-123"
+    )
+
+    with SessionLocal() as db:
+        admin = User(
+            employee_no=(
+                f"USER-RBAC-ADMIN-{unique_suffix}"
+            ),
+            username=admin_username,
+            full_name=(
+                "User RBAC Admin"
+            ),
+            department="Management",
+            position="Administrator",
+            access_page="admin",
+            password_hash=hash_password(
+                admin_password
+            ),
+            role="admin",
+            is_active=True,
+        )
+
+        # --------------------------------------------------------
+        # This operator deliberately uses access_page=admin.
+        #
+        # access_page controls frontend/page experience only.
+        # Backend authorization must continue to use role-based
+        # permissions, so this user must NOT gain users.view,
+        # users.create or users.edit automatically.
+        # --------------------------------------------------------
+
+        operator = User(
+            employee_no=(
+                f"USER-RBAC-OP-{unique_suffix}"
+            ),
+            username=operator_username,
+            full_name=(
+                "User RBAC Operator"
+            ),
+            department="Operations",
+            position="Operator",
+            access_page="admin",
+            password_hash=hash_password(
+                operator_password
+            ),
+            role="operator",
+            is_active=True,
+        )
+
+        employee = User(
+            employee_no=(
+                f"USER-RBAC-E-{unique_suffix}"
+            ),
+            username=employee_username,
+            full_name=(
+                "User RBAC Employee"
+            ),
+            department="Production",
+            position="Technician",
+            access_page="employee",
+            password_hash=hash_password(
+                employee_password
+            ),
+            role="employee",
+            is_active=True,
+        )
+
+        db.add(admin)
+        db.add(operator)
+        db.add(employee)
+        db.flush()
+
+        # --------------------------------------------------------
+        # The local SQLite integration database can persist between
+        # test runs. Remove any old user-management mappings from
+        # operator/employee so this test always verifies the intended
+        # initial permission model deterministically.
+        # --------------------------------------------------------
+
+        user_permission_codes = {
+            "users.view",
+            "users.create",
+            "users.edit",
+        }
+
+        user_permissions = (
+            db.query(Permission)
+            .filter(
+                Permission.code.in_(
+                    user_permission_codes
+                )
+            )
+            .all()
+        )
+
+        user_permission_ids = {
+            permission.id
+            for permission in user_permissions
+        }
+
+        if user_permission_ids:
+            (
+                db.query(RolePermission)
+                .filter(
+                    RolePermission.role.in_(
+                        {
+                            "operator",
+                            "employee",
+                        }
+                    ),
+                    RolePermission.permission_id.in_(
+                        user_permission_ids
+                    ),
+                )
+                .delete(
+                    synchronize_session=False
+                )
+            )
+
+        db.commit()
+
+    client = TestClient(
+        app
+    )
+
+    # ============================================================
+    # Login
+    # ============================================================
+
+    admin_login = client.post(
+        "/api/v1/auth/login",
+        json={
+            "username": admin_username,
+            "password": admin_password,
+        },
+    )
+
+    assert (
+        admin_login.status_code
+        == 200
+    )
+
+    admin_headers = {
+        "Authorization": (
+            f"Bearer "
+            f"{admin_login.json()['access_token']}"
+        )
+    }
+
+    operator_login = client.post(
+        "/api/v1/auth/login",
+        json={
+            "username": operator_username,
+            "password": operator_password,
+        },
+    )
+
+    assert (
+        operator_login.status_code
+        == 200
+    )
+
+    operator_headers = {
+        "Authorization": (
+            f"Bearer "
+            f"{operator_login.json()['access_token']}"
+        )
+    }
+
+    employee_login = client.post(
+        "/api/v1/auth/login",
+        json={
+            "username": employee_username,
+            "password": employee_password,
+        },
+    )
+
+    assert (
+        employee_login.status_code
+        == 200
+    )
+
+    employee_headers = {
+        "Authorization": (
+            f"Bearer "
+            f"{employee_login.json()['access_token']}"
+        )
+    }
+
+    # ============================================================
+    # access_page=admin Must Not Change Backend Authorization
+    # ============================================================
+
+    operator_me = client.get(
+        "/api/v1/auth/me",
+        headers=operator_headers,
+    )
+
+    assert (
+        operator_me.status_code
+        == 200
+    )
+
+    assert (
+        operator_me.json()["role"]
+        == "operator"
+    )
+
+    assert (
+        operator_me.json()["access_page"]
+        == "admin"
+    )
+
+    # ============================================================
+    # Admin Can View Users
+    # ============================================================
+
+    admin_user_list = client.get(
+        "/api/v1/admin/users?limit=100",
+        headers=admin_headers,
+    )
+
+    assert (
+        admin_user_list.status_code
+        == 200
+    )
+
+    admin_usernames = {
+        item["username"]
+        for item
+        in admin_user_list.json()["items"]
+    }
+
+    assert (
+        operator_username
+        in admin_usernames
+    )
+
+    assert (
+        employee_username
+        in admin_usernames
+    )
+
+    # ============================================================
+    # Operator Cannot View Users Without users.view
+    # ============================================================
+
+    operator_user_list = client.get(
+        "/api/v1/admin/users",
+        headers=operator_headers,
+    )
+
+    assert (
+        operator_user_list.status_code
+        == 403
+    )
+
+    # ============================================================
+    # Employee Cannot View Users Without users.view
+    # ============================================================
+
+    employee_user_list = client.get(
+        "/api/v1/admin/users",
+        headers=employee_headers,
+    )
+
+    assert (
+        employee_user_list.status_code
+        == 403
+    )
+
+    # ============================================================
+    # Operator Cannot Create User Without users.create
+    # ============================================================
+
+    operator_create_attempt = client.post(
+        "/api/v1/admin/users",
+        headers=operator_headers,
+        json={
+            "employee_no": (
+                f"USER-RBAC-OP-CREATE-{unique_suffix}"
+            ),
+            "username": (
+                f"user-rbac-op-created-{unique_suffix}"
+            ),
+            "full_name": (
+                "Operator Unauthorized Create"
+            ),
+            "department": "Operations",
+            "position": "Operator",
+            "access_page": "employee",
+            "password": (
+                "Unauthorized-create-123"
+            ),
+            "role": "employee",
+        },
+    )
+
+    assert (
+        operator_create_attempt.status_code
+        == 403
+    )
+
+    # ============================================================
+    # Employee Cannot Create User Without users.create
+    # ============================================================
+
+    employee_create_attempt = client.post(
+        "/api/v1/admin/users",
+        headers=employee_headers,
+        json={
+            "employee_no": (
+                f"USER-RBAC-E-CREATE-{unique_suffix}"
+            ),
+            "username": (
+                f"user-rbac-e-created-{unique_suffix}"
+            ),
+            "full_name": (
+                "Employee Unauthorized Create"
+            ),
+            "department": "Production",
+            "position": "Technician",
+            "access_page": "employee",
+            "password": (
+                "Unauthorized-create-456"
+            ),
+            "role": "employee",
+        },
+    )
+
+    assert (
+        employee_create_attempt.status_code
+        == 403
+    )
+
+    # ============================================================
+    # Admin Can Create User
+    # ============================================================
+
+    managed_username = (
+        f"user-rbac-managed-{unique_suffix}"
+    )
+
+    admin_create_user = client.post(
+        "/api/v1/admin/users",
+        headers=admin_headers,
+        json={
+            "employee_no": (
+                f"USER-RBAC-MANAGED-{unique_suffix}"
+            ),
+            "username": managed_username,
+            "full_name": (
+                "User RBAC Managed Employee"
+            ),
+            "department": "Production",
+            "position": "Technician",
+            "access_page": "employee",
+            "password": (
+                "Managed-user-password-123"
+            ),
+            "role": "employee",
+        },
+    )
+
+    assert (
+        admin_create_user.status_code
+        == 201
+    )
+
+    managed_user = (
+        admin_create_user.json()
+    )
+
+    managed_user_id = (
+        managed_user["id"]
+    )
+
+    assert (
+        managed_user["username"]
+        == managed_username
+    )
+
+    # ============================================================
+    # Operator Cannot Edit User Without users.edit
+    #
+    # access_page=admin must not bypass this permission.
+    # ============================================================
+
+    operator_edit_attempt = client.patch(
+        (
+            "/api/v1/admin/users/"
+            f"{managed_user_id}"
+        ),
+        headers=operator_headers,
+        json={
+            "full_name": (
+                "Operator Unauthorized Edit"
+            ),
+        },
+    )
+
+    assert (
+        operator_edit_attempt.status_code
+        == 403
+    )
+
+    # ============================================================
+    # Employee Cannot Edit User Without users.edit
+    # ============================================================
+
+    employee_edit_attempt = client.patch(
+        (
+            "/api/v1/admin/users/"
+            f"{managed_user_id}"
+        ),
+        headers=employee_headers,
+        json={
+            "full_name": (
+                "Employee Unauthorized Edit"
+            ),
+        },
+    )
+
+    assert (
+        employee_edit_attempt.status_code
+        == 403
+    )
+
+    # ============================================================
+    # Admin Can Edit User
+    # ============================================================
+
+    admin_edit_user = client.patch(
+        (
+            "/api/v1/admin/users/"
+            f"{managed_user_id}"
+        ),
+        headers=admin_headers,
+        json={
+            "full_name": (
+                "User RBAC Managed Employee Updated"
+            ),
+        },
+    )
+
+    assert (
+        admin_edit_user.status_code
+        == 200
+    )
+
+    assert (
+        admin_edit_user.json()["id"]
+        == managed_user_id
+    )
+
+    assert (
+        admin_edit_user.json()["full_name"]
+        == (
+            "User RBAC Managed Employee Updated"
+        )
+    )
+
+    # ============================================================
+    # Admin List Immediately Reflects Updated User
+    # ============================================================
+
+    final_admin_user_list = client.get(
+        "/api/v1/admin/users?limit=100",
+        headers=admin_headers,
+    )
+
+    assert (
+        final_admin_user_list.status_code
+        == 200
+    )
+
+    final_managed_user = next(
+        item
+        for item
+        in final_admin_user_list.json()["items"]
+        if item["id"] == managed_user_id
+    )
+
+    assert (
+        final_managed_user["full_name"]
+        == (
+            "User RBAC Managed Employee Updated"
+        )
+    )
+
+
+
+def test_admin_leave_management_permissions() -> None:
+    # ============================================================
+    # Database Setup
+    # ============================================================
+
+    Base.metadata.create_all(
+        engine
+    )
+
+    unique_suffix = (
+        datetime.now(UTC)
+        .strftime("%Y%m%d%H%M%S%f")
+    )
+
+    admin_username = (
+        f"leave-rbac-admin-{unique_suffix}"
+    )
+
+    operator_username = (
+        f"leave-rbac-operator-{unique_suffix}"
+    )
+
+    employee_username = (
+        f"leave-rbac-employee-{unique_suffix}"
+    )
+
+    admin_password = (
+        "Leave-rbac-admin-123"
+    )
+
+    operator_password = (
+        "Leave-rbac-operator-123"
+    )
+
+    employee_password = (
+        "Leave-rbac-employee-123"
+    )
+
+    with SessionLocal() as db:
+        admin = User(
+            employee_no=(
+                f"LEAVE-RBAC-ADMIN-{unique_suffix}"
+            ),
+            username=admin_username,
+            full_name=(
+                "Leave RBAC Admin"
+            ),
+            department="Management",
+            position="Administrator",
+            access_page="admin",
+            password_hash=hash_password(
+                admin_password
+            ),
+            role="admin",
+            is_active=True,
+        )
+
+        # --------------------------------------------------------
+        # access_page=admin is intentional here.
+        # It must not grant backend approve/reject permissions.
+        # --------------------------------------------------------
+
+        operator = User(
+            employee_no=(
+                f"LEAVE-RBAC-OP-{unique_suffix}"
+            ),
+            username=operator_username,
+            full_name=(
+                "Leave RBAC Operator"
+            ),
+            department="Operations",
+            position="Operator",
+            access_page="admin",
+            password_hash=hash_password(
+                operator_password
+            ),
+            role="operator",
+            is_active=True,
+        )
+
+        employee = User(
+            employee_no=(
+                f"LEAVE-RBAC-E-{unique_suffix}"
+            ),
+            username=employee_username,
+            full_name=(
+                "Leave RBAC Employee"
+            ),
+            department="Production",
+            position="Technician",
+            access_page="employee",
+            password_hash=hash_password(
+                employee_password
+            ),
+            role="employee",
+            is_active=True,
+        )
+
+        db.add(admin)
+        db.add(operator)
+        db.add(employee)
+        db.flush()
+
+        # --------------------------------------------------------
+        # SQLite integration tests use Base.metadata.create_all(),
+        # so Alembic permission seed rows are not guaranteed.
+        # Make this test deterministic:
+        #
+        # operator -> leave.view only
+        # employee -> no administrative Leave permission
+        # --------------------------------------------------------
+
+        permission_definitions = {
+            "leave.view": (
+                "View Leave Management",
+                "View administrative Leave Management records.",
+            ),
+            "leave.approve": (
+                "Approve Leave Requests",
+                "Approve pending Leave Requests.",
+            ),
+            "leave.reject": (
+                "Reject Leave Requests",
+                "Reject pending Leave Requests.",
+            ),
+        }
+
+        permissions_by_code = {}
+
+        for code, (
+            name,
+            description,
+        ) in permission_definitions.items():
+            permission = (
+                db.query(Permission)
+                .filter(
+                    Permission.code == code
+                )
+                .first()
+            )
+
+            if permission is None:
+                permission = Permission(
+                    code=code,
+                    name=name,
+                    description=description,
+                )
+                db.add(permission)
+                db.flush()
+
+            permissions_by_code[code] = permission
+
+        permission_ids = {
+            permission.id
+            for permission
+            in permissions_by_code.values()
+        }
+
+        (
+            db.query(RolePermission)
+            .filter(
+                RolePermission.role.in_(
+                    {
+                        "operator",
+                        "employee",
+                    }
+                ),
+                RolePermission.permission_id.in_(
+                    permission_ids
+                ),
+            )
+            .delete(
+                synchronize_session=False
+            )
+        )
+
+        db.add(
+            RolePermission(
+                role="operator",
+                permission_id=(
+                    permissions_by_code[
+                        "leave.view"
+                    ].id
+                ),
+            )
+        )
+
+        db.commit()
+
+    client = TestClient(
+        app
+    )
+
+    # ============================================================
+    # Login
+    # ============================================================
+
+    admin_login = client.post(
+        "/api/v1/auth/login",
+        json={
+            "username": admin_username,
+            "password": admin_password,
+        },
+    )
+
+    assert (
+        admin_login.status_code
+        == 200
+    )
+
+    admin_headers = {
+        "Authorization": (
+            f"Bearer "
+            f"{admin_login.json()['access_token']}"
+        )
+    }
+
+    operator_login = client.post(
+        "/api/v1/auth/login",
+        json={
+            "username": operator_username,
+            "password": operator_password,
+        },
+    )
+
+    assert (
+        operator_login.status_code
+        == 200
+    )
+
+    operator_headers = {
+        "Authorization": (
+            f"Bearer "
+            f"{operator_login.json()['access_token']}"
+        )
+    }
+
+    employee_login = client.post(
+        "/api/v1/auth/login",
+        json={
+            "username": employee_username,
+            "password": employee_password,
+        },
+    )
+
+    assert (
+        employee_login.status_code
+        == 200
+    )
+
+    employee_headers = {
+        "Authorization": (
+            f"Bearer "
+            f"{employee_login.json()['access_token']}"
+        )
+    }
+
+    operator_me = client.get(
+        "/api/v1/auth/me",
+        headers=operator_headers,
+    )
+
+    assert (
+        operator_me.status_code
+        == 200
+    )
+
+    assert (
+        operator_me.json()["role"]
+        == "operator"
+    )
+
+    assert (
+        operator_me.json()["access_page"]
+        == "admin"
+    )
+
+    # ============================================================
+    # Employee Creates Two Pending Leave Requests
+    # ============================================================
+
+    approve_candidate = client.post(
+        "/api/v1/leave-requests",
+        headers=employee_headers,
+        json={
+            "leave_type": "annual_leave",
+            "dates": [
+                "2099-10-05",
+            ],
+            "reason": (
+                "Leave RBAC approval test"
+            ),
+        },
+    )
+
+    assert (
+        approve_candidate.status_code
+        == 201
+    )
+
+    approve_candidate_id = (
+        approve_candidate.json()["id"]
+    )
+
+    reject_candidate = client.post(
+        "/api/v1/leave-requests",
+        headers=employee_headers,
+        json={
+            "leave_type": "casual_leave",
+            "dates": [
+                "2099-10-06",
+            ],
+            "reason": (
+                "Leave RBAC rejection test"
+            ),
+        },
+    )
+
+    assert (
+        reject_candidate.status_code
+        == 201
+    )
+
+    reject_candidate_id = (
+        reject_candidate.json()["id"]
+    )
+
+    # ============================================================
+    # Admin Can View Administrative Leave Management
+    # ============================================================
+
+    admin_list = client.get(
+        "/api/v1/admin/leave-requests?status=pending",
+        headers=admin_headers,
+    )
+
+    assert (
+        admin_list.status_code
+        == 200
+    )
+
+    admin_pending_ids = {
+        item["id"]
+        for item
+        in admin_list.json()["items"]
+    }
+
+    assert (
+        approve_candidate_id
+        in admin_pending_ids
+    )
+
+    assert (
+        reject_candidate_id
+        in admin_pending_ids
+    )
+
+    admin_detail = client.get(
+        (
+            "/api/v1/admin/leave-requests/"
+            f"{approve_candidate_id}"
+        ),
+        headers=admin_headers,
+    )
+
+    assert (
+        admin_detail.status_code
+        == 200
+    )
+
+    # ============================================================
+    # Operator With leave.view Can View Administrative Leave Data
+    # ============================================================
+
+    operator_list = client.get(
+        "/api/v1/admin/leave-requests?status=pending",
+        headers=operator_headers,
+    )
+
+    assert (
+        operator_list.status_code
+        == 200
+    )
+
+    operator_pending_ids = {
+        item["id"]
+        for item
+        in operator_list.json()["items"]
+    }
+
+    assert (
+        approve_candidate_id
+        in operator_pending_ids
+    )
+
+    assert (
+        reject_candidate_id
+        in operator_pending_ids
+    )
+
+    operator_detail = client.get(
+        (
+            "/api/v1/admin/leave-requests/"
+            f"{approve_candidate_id}"
+        ),
+        headers=operator_headers,
+    )
+
+    assert (
+        operator_detail.status_code
+        == 200
+    )
+
+    # ============================================================
+    # Employee Cannot View Administrative Leave Management
+    # ============================================================
+
+    employee_admin_list = client.get(
+        "/api/v1/admin/leave-requests",
+        headers=employee_headers,
+    )
+
+    assert (
+        employee_admin_list.status_code
+        == 403
+    )
+
+    employee_admin_detail = client.get(
+        (
+            "/api/v1/admin/leave-requests/"
+            f"{approve_candidate_id}"
+        ),
+        headers=employee_headers,
+    )
+
+    assert (
+        employee_admin_detail.status_code
+        == 403
+    )
+
+    # ============================================================
+    # Operator Cannot Approve Without leave.approve
+    # access_page=admin Must Not Bypass This Permission
+    # ============================================================
+
+    operator_approve = client.patch(
+        (
+            "/api/v1/admin/leave-requests/"
+            f"{approve_candidate_id}/approve"
+        ),
+        headers=operator_headers,
+        json={
+            "note": (
+                "Operator unauthorized approval"
+            ),
+        },
+    )
+
+    assert (
+        operator_approve.status_code
+        == 403
+    )
+
+    # ============================================================
+    # Employee Cannot Approve Without leave.approve
+    # ============================================================
+
+    employee_approve = client.patch(
+        (
+            "/api/v1/admin/leave-requests/"
+            f"{approve_candidate_id}/approve"
+        ),
+        headers=employee_headers,
+        json={
+            "note": (
+                "Employee unauthorized approval"
+            ),
+        },
+    )
+
+    assert (
+        employee_approve.status_code
+        == 403
+    )
+
+    # ============================================================
+    # Operator Cannot Reject Without leave.reject
+    # access_page=admin Must Not Bypass This Permission
+    # ============================================================
+
+    operator_reject = client.patch(
+        (
+            "/api/v1/admin/leave-requests/"
+            f"{reject_candidate_id}/reject"
+        ),
+        headers=operator_headers,
+        json={
+            "reason": (
+                "Operator unauthorized rejection"
+            ),
+        },
+    )
+
+    assert (
+        operator_reject.status_code
+        == 403
+    )
+
+    # ============================================================
+    # Employee Cannot Reject Without leave.reject
+    # ============================================================
+
+    employee_reject = client.patch(
+        (
+            "/api/v1/admin/leave-requests/"
+            f"{reject_candidate_id}/reject"
+        ),
+        headers=employee_headers,
+        json={
+            "reason": (
+                "Employee unauthorized rejection"
+            ),
+        },
+    )
+
+    assert (
+        employee_reject.status_code
+        == 403
+    )
+
+    # ============================================================
+    # Admin Can Approve
+    # ============================================================
+
+    admin_approve = client.patch(
+        (
+            "/api/v1/admin/leave-requests/"
+            f"{approve_candidate_id}/approve"
+        ),
+        headers=admin_headers,
+        json={
+            "note": (
+                "Admin approved Leave RBAC test"
+            ),
+        },
+    )
+
+    assert (
+        admin_approve.status_code
+        == 200
+    )
+
+    assert (
+        admin_approve.json()["status"]
+        == "approved"
+    )
+
+    # ============================================================
+    # Admin Can Reject
+    # ============================================================
+
+    admin_reject = client.patch(
+        (
+            "/api/v1/admin/leave-requests/"
+            f"{reject_candidate_id}/reject"
+        ),
+        headers=admin_headers,
+        json={
+            "reason": (
+                "Admin rejected Leave RBAC test"
+            ),
+        },
+    )
+
+    assert (
+        admin_reject.status_code
+        == 200
+    )
+
+    assert (
+        admin_reject.json()["status"]
+        == "rejected"
+    )
 
 def test_leave_management_flow(
     tmp_path,
@@ -2032,6 +3622,1218 @@ def test_leave_management_flow(
         == "rejected"
     )
 
+
+
+
+def test_admin_dashboard_leave_calendar_permissions() -> None:
+    # ============================================================
+    # Database Setup
+    # ============================================================
+
+    Base.metadata.create_all(
+        engine
+    )
+
+    unique_suffix = (
+        datetime.now(UTC)
+        .strftime("%Y%m%d%H%M%S%f")
+    )
+
+    admin_username = (
+        f"admin-view-rbac-admin-{unique_suffix}"
+    )
+
+    operator_username = (
+        f"admin-view-rbac-operator-{unique_suffix}"
+    )
+
+    employee_username = (
+        f"admin-view-rbac-employee-{unique_suffix}"
+    )
+
+    admin_password = (
+        "Admin-view-rbac-admin-123"
+    )
+
+    operator_password = (
+        "Admin-view-rbac-operator-123"
+    )
+
+    employee_password = (
+        "Admin-view-rbac-employee-123"
+    )
+
+    with SessionLocal() as db:
+        admin = User(
+            employee_no=(
+                f"ADMIN-VIEW-RBAC-A-{unique_suffix}"
+            ),
+            username=admin_username,
+            full_name=(
+                "Admin View RBAC Admin"
+            ),
+            department="Management",
+            position="Administrator",
+            access_page="admin",
+            password_hash=hash_password(
+                admin_password
+            ),
+            role="admin",
+            is_active=True,
+        )
+
+        operator = User(
+            employee_no=(
+                f"ADMIN-VIEW-RBAC-O-{unique_suffix}"
+            ),
+            username=operator_username,
+            full_name=(
+                "Admin View RBAC Operator"
+            ),
+            department="Operations",
+            position="Operator",
+            access_page="employee",
+            password_hash=hash_password(
+                operator_password
+            ),
+            role="operator",
+            is_active=True,
+        )
+
+        # --------------------------------------------------------
+        # access_page=admin is deliberate.
+        #
+        # The employee must still be denied because access_page is
+        # frontend/UI state only and is not backend authorization.
+        # --------------------------------------------------------
+
+        employee = User(
+            employee_no=(
+                f"ADMIN-VIEW-RBAC-E-{unique_suffix}"
+            ),
+            username=employee_username,
+            full_name=(
+                "Admin View RBAC Employee"
+            ),
+            department="Production",
+            position="Technician",
+            access_page="admin",
+            password_hash=hash_password(
+                employee_password
+            ),
+            role="employee",
+            is_active=True,
+        )
+
+        db.add(admin)
+        db.add(operator)
+        db.add(employee)
+        db.flush()
+
+        # --------------------------------------------------------
+        # SQLite create_all() does not apply Alembic seed rows.
+        #
+        # Deterministic permission model for this test:
+        #
+        # operator -> dashboard.view + leave.view
+        # employee -> neither permission
+        # --------------------------------------------------------
+
+        permission_definitions = {
+            "dashboard.view": (
+                "View Dashboard",
+                "View the administrator dashboard.",
+            ),
+            "leave.view": (
+                "View Leave Management",
+                "View administrative Leave Management records.",
+            ),
+        }
+
+        permissions_by_code = {}
+
+        for code, (
+            name,
+            description,
+        ) in permission_definitions.items():
+            permission = (
+                db.query(Permission)
+                .filter(
+                    Permission.code == code
+                )
+                .first()
+            )
+
+            if permission is None:
+                permission = Permission(
+                    code=code,
+                    name=name,
+                    description=description,
+                )
+
+                db.add(permission)
+                db.flush()
+
+            permissions_by_code[code] = permission
+
+        permission_ids = {
+            permission.id
+            for permission
+            in permissions_by_code.values()
+        }
+
+        (
+            db.query(RolePermission)
+            .filter(
+                RolePermission.role.in_(
+                    {
+                        "operator",
+                        "employee",
+                    }
+                ),
+                RolePermission.permission_id.in_(
+                    permission_ids
+                ),
+            )
+            .delete(
+                synchronize_session=False
+            )
+        )
+
+        for code in {
+            "dashboard.view",
+            "leave.view",
+        }:
+            db.add(
+                RolePermission(
+                    role="operator",
+                    permission_id=(
+                        permissions_by_code[
+                            code
+                        ].id
+                    ),
+                )
+            )
+
+        db.commit()
+
+    client = TestClient(
+        app
+    )
+
+    # ============================================================
+    # Login
+    # ============================================================
+
+    admin_login = client.post(
+        "/api/v1/auth/login",
+        json={
+            "username": admin_username,
+            "password": admin_password,
+        },
+    )
+
+    assert (
+        admin_login.status_code
+        == 200
+    )
+
+    admin_headers = {
+        "Authorization": (
+            f"Bearer "
+            f"{admin_login.json()['access_token']}"
+        )
+    }
+
+    operator_login = client.post(
+        "/api/v1/auth/login",
+        json={
+            "username": operator_username,
+            "password": operator_password,
+        },
+    )
+
+    assert (
+        operator_login.status_code
+        == 200
+    )
+
+    operator_headers = {
+        "Authorization": (
+            f"Bearer "
+            f"{operator_login.json()['access_token']}"
+        )
+    }
+
+    employee_login = client.post(
+        "/api/v1/auth/login",
+        json={
+            "username": employee_username,
+            "password": employee_password,
+        },
+    )
+
+    assert (
+        employee_login.status_code
+        == 200
+    )
+
+    employee_headers = {
+        "Authorization": (
+            f"Bearer "
+            f"{employee_login.json()['access_token']}"
+        )
+    }
+
+    employee_me = client.get(
+        "/api/v1/auth/me",
+        headers=employee_headers,
+    )
+
+    assert (
+        employee_me.status_code
+        == 200
+    )
+
+    assert (
+        employee_me.json()["role"]
+        == "employee"
+    )
+
+    assert (
+        employee_me.json()["access_page"]
+        == "admin"
+    )
+
+    # ============================================================
+    # Admin Can View Dashboard
+    # ============================================================
+
+    admin_dashboard = client.get(
+        "/api/v1/admin/dashboard",
+        headers=admin_headers,
+    )
+
+    assert (
+        admin_dashboard.status_code
+        == 200
+    )
+
+    assert (
+        "business_date"
+        in admin_dashboard.json()
+    )
+
+    # ============================================================
+    # Operator With dashboard.view Can View Dashboard
+    # ============================================================
+
+    operator_dashboard = client.get(
+        "/api/v1/admin/dashboard",
+        headers=operator_headers,
+    )
+
+    assert (
+        operator_dashboard.status_code
+        == 200
+    )
+
+    assert (
+        "today_attendance"
+        in operator_dashboard.json()
+    )
+
+    # ============================================================
+    # Employee Cannot View Dashboard
+    #
+    # access_page=admin must not bypass dashboard.view.
+    # ============================================================
+
+    employee_dashboard = client.get(
+        "/api/v1/admin/dashboard",
+        headers=employee_headers,
+    )
+
+    assert (
+        employee_dashboard.status_code
+        == 403
+    )
+
+    # ============================================================
+    # Admin Can View Leave Calendar
+    # ============================================================
+
+    admin_leave_calendar = client.get(
+        (
+            "/api/v1/admin/leave-calendar"
+            "?start_date=2099-12-01"
+            "&end_date=2099-12-31"
+        ),
+        headers=admin_headers,
+    )
+
+    assert (
+        admin_leave_calendar.status_code
+        == 200
+    )
+
+    assert (
+        admin_leave_calendar.json()[
+            "start_date"
+        ]
+        == "2099-12-01"
+    )
+
+    assert (
+        admin_leave_calendar.json()[
+            "end_date"
+        ]
+        == "2099-12-31"
+    )
+
+    # ============================================================
+    # Operator With leave.view Can View Leave Calendar
+    # ============================================================
+
+    operator_leave_calendar = client.get(
+        (
+            "/api/v1/admin/leave-calendar"
+            "?start_date=2099-12-01"
+            "&end_date=2099-12-31"
+        ),
+        headers=operator_headers,
+    )
+
+    assert (
+        operator_leave_calendar.status_code
+        == 200
+    )
+
+    assert isinstance(
+        operator_leave_calendar.json()[
+            "items"
+        ],
+        list,
+    )
+
+    # ============================================================
+    # Employee Cannot View Leave Calendar
+    #
+    # access_page=admin must not bypass leave.view.
+    # ============================================================
+
+    employee_leave_calendar = client.get(
+        (
+            "/api/v1/admin/leave-calendar"
+            "?start_date=2099-12-01"
+            "&end_date=2099-12-31"
+        ),
+        headers=employee_headers,
+    )
+
+    assert (
+        employee_leave_calendar.status_code
+        == 403
+    )
+
+def test_admin_shift_management_permissions() -> None:
+    # ============================================================
+    # Database Setup
+    # ============================================================
+
+    Base.metadata.create_all(
+        engine
+    )
+
+    unique_suffix = (
+        datetime.now(UTC)
+        .strftime("%Y%m%d%H%M%S%f")
+    )
+
+    admin_username = (
+        f"shift-rbac-admin-{unique_suffix}"
+    )
+
+    operator_username = (
+        f"shift-rbac-operator-{unique_suffix}"
+    )
+
+    employee_username = (
+        f"shift-rbac-employee-{unique_suffix}"
+    )
+
+    admin_password = (
+        "Shift-rbac-admin-123"
+    )
+
+    operator_password = (
+        "Shift-rbac-operator-123"
+    )
+
+    employee_password = (
+        "Shift-rbac-employee-123"
+    )
+
+    with SessionLocal() as db:
+        admin = User(
+            employee_no=(
+                f"SHIFT-RBAC-ADMIN-{unique_suffix}"
+            ),
+            username=admin_username,
+            full_name=(
+                "Shift RBAC Admin"
+            ),
+            department="Management",
+            position="Administrator",
+            access_page="admin",
+            password_hash=hash_password(
+                admin_password
+            ),
+            role="admin",
+            is_active=True,
+        )
+
+        # --------------------------------------------------------
+        # access_page=admin is intentional.
+        #
+        # It must not grant any backend Shift manage permission.
+        # --------------------------------------------------------
+
+        operator = User(
+            employee_no=(
+                f"SHIFT-RBAC-OP-{unique_suffix}"
+            ),
+            username=operator_username,
+            full_name=(
+                "Shift RBAC Operator"
+            ),
+            department="Operations",
+            position="Operator",
+            access_page="admin",
+            password_hash=hash_password(
+                operator_password
+            ),
+            role="operator",
+            is_active=True,
+        )
+
+        employee = User(
+            employee_no=(
+                f"SHIFT-RBAC-E-{unique_suffix}"
+            ),
+            username=employee_username,
+            full_name=(
+                "Shift RBAC Employee"
+            ),
+            department="Production",
+            position="Technician",
+            access_page="employee",
+            password_hash=hash_password(
+                employee_password
+            ),
+            role="employee",
+            is_active=True,
+        )
+
+        db.add(admin)
+        db.add(operator)
+        db.add(employee)
+        db.flush()
+
+        employee_id = employee.id
+
+        # --------------------------------------------------------
+        # SQLite integration tests use Base.metadata.create_all(),
+        # so Alembic seed rows are not guaranteed.
+        #
+        # Make the permission model deterministic:
+        #
+        # operator:
+        #   shifts.view
+        #   shift_assignments.view
+        #   shift_overrides.view
+        #   shift_roster.view
+        #
+        # operator has NO matching manage permissions.
+        # employee has NO administrative Shift permissions.
+        # --------------------------------------------------------
+
+        permission_definitions = {
+            "shifts.view": (
+                "View Shifts",
+                "View Shift definitions.",
+            ),
+            "shifts.manage": (
+                "Manage Shifts",
+                "Create, update and delete Shift definitions.",
+            ),
+            "shift_assignments.view": (
+                "View Shift Assignments",
+                "View Shift Assignments.",
+            ),
+            "shift_assignments.manage": (
+                "Manage Shift Assignments",
+                "Create, update and delete Shift Assignments.",
+            ),
+            "shift_overrides.view": (
+                "View Shift Overrides",
+                "View Shift Day Overrides.",
+            ),
+            "shift_overrides.manage": (
+                "Manage Shift Overrides",
+                "Create, update and delete Shift Day Overrides.",
+            ),
+            "shift_roster.view": (
+                "View Shift Roster",
+                "View the weekly Shift roster.",
+            ),
+        }
+
+        permissions_by_code = {}
+
+        for code, (
+            name,
+            description,
+        ) in permission_definitions.items():
+            permission = (
+                db.query(Permission)
+                .filter(
+                    Permission.code == code
+                )
+                .first()
+            )
+
+            if permission is None:
+                permission = Permission(
+                    code=code,
+                    name=name,
+                    description=description,
+                )
+
+                db.add(permission)
+                db.flush()
+
+            permissions_by_code[code] = permission
+
+        permission_ids = {
+            permission.id
+            for permission
+            in permissions_by_code.values()
+        }
+
+        (
+            db.query(RolePermission)
+            .filter(
+                RolePermission.role.in_(
+                    {
+                        "operator",
+                        "employee",
+                    }
+                ),
+                RolePermission.permission_id.in_(
+                    permission_ids
+                ),
+            )
+            .delete(
+                synchronize_session=False
+            )
+        )
+
+        operator_view_permissions = {
+            "shifts.view",
+            "shift_assignments.view",
+            "shift_overrides.view",
+            "shift_roster.view",
+        }
+
+        for code in operator_view_permissions:
+            db.add(
+                RolePermission(
+                    role="operator",
+                    permission_id=(
+                        permissions_by_code[
+                            code
+                        ].id
+                    ),
+                )
+            )
+
+        db.commit()
+
+    client = TestClient(
+        app
+    )
+
+    # ============================================================
+    # Login
+    # ============================================================
+
+    admin_login = client.post(
+        "/api/v1/auth/login",
+        json={
+            "username": admin_username,
+            "password": admin_password,
+        },
+    )
+
+    assert (
+        admin_login.status_code
+        == 200
+    )
+
+    admin_headers = {
+        "Authorization": (
+            f"Bearer "
+            f"{admin_login.json()['access_token']}"
+        )
+    }
+
+    operator_login = client.post(
+        "/api/v1/auth/login",
+        json={
+            "username": operator_username,
+            "password": operator_password,
+        },
+    )
+
+    assert (
+        operator_login.status_code
+        == 200
+    )
+
+    operator_headers = {
+        "Authorization": (
+            f"Bearer "
+            f"{operator_login.json()['access_token']}"
+        )
+    }
+
+    employee_login = client.post(
+        "/api/v1/auth/login",
+        json={
+            "username": employee_username,
+            "password": employee_password,
+        },
+    )
+
+    assert (
+        employee_login.status_code
+        == 200
+    )
+
+    employee_headers = {
+        "Authorization": (
+            f"Bearer "
+            f"{employee_login.json()['access_token']}"
+        )
+    }
+
+    # ============================================================
+    # access_page=admin Must Not Change Backend Authorization
+    # ============================================================
+
+    operator_me = client.get(
+        "/api/v1/auth/me",
+        headers=operator_headers,
+    )
+
+    assert (
+        operator_me.status_code
+        == 200
+    )
+
+    assert (
+        operator_me.json()["role"]
+        == "operator"
+    )
+
+    assert (
+        operator_me.json()["access_page"]
+        == "admin"
+    )
+
+    # ============================================================
+    # Admin Creates Shift
+    # ============================================================
+
+    admin_create_shift = client.post(
+        "/api/v1/admin/shifts",
+        headers=admin_headers,
+        json={
+            "start_time": "09:00:00",
+            "end_time": "17:00:00",
+            "break_minutes": 30,
+            "description": (
+                "Shift RBAC test shift"
+            ),
+        },
+    )
+
+    assert (
+        admin_create_shift.status_code
+        == 201
+    )
+
+    shift_id = (
+        admin_create_shift.json()["id"]
+    )
+
+    # ============================================================
+    # Admin Creates Assignment
+    # ============================================================
+
+    admin_create_assignment = client.post(
+        "/api/v1/admin/shift-assignments",
+        headers=admin_headers,
+        json={
+            "user_id": employee_id,
+            "shift_id": shift_id,
+            "effective_from": "2099-11-02",
+            "effective_to": "2099-11-08",
+            "monday_on": True,
+            "tuesday_on": True,
+            "wednesday_on": True,
+            "thursday_on": True,
+            "friday_on": True,
+            "saturday_on": False,
+            "sunday_on": False,
+        },
+    )
+
+    assert (
+        admin_create_assignment.status_code
+        == 201
+    )
+
+    assignment_id = (
+        admin_create_assignment.json()["id"]
+    )
+
+    # ============================================================
+    # Admin Creates Day Override
+    # ============================================================
+
+    admin_create_override = client.post(
+        "/api/v1/admin/shift-overrides",
+        headers=admin_headers,
+        json={
+            "user_id": employee_id,
+            "override_date": "2099-11-07",
+            "override_type": "on",
+            "shift_id": shift_id,
+            "reason": (
+                "Shift RBAC Saturday override"
+            ),
+        },
+    )
+
+    assert (
+        admin_create_override.status_code
+        == 201
+    )
+
+    override_id = (
+        admin_create_override.json()["id"]
+    )
+
+    # ============================================================
+    # Operator With shifts.view Can View Shifts
+    # ============================================================
+
+    operator_shift_list = client.get(
+        "/api/v1/admin/shifts?limit=100",
+        headers=operator_headers,
+    )
+
+    assert (
+        operator_shift_list.status_code
+        == 200
+    )
+
+    assert any(
+        item["id"] == shift_id
+        for item
+        in operator_shift_list.json()["items"]
+    )
+
+    operator_shift_detail = client.get(
+        (
+            "/api/v1/admin/shifts/"
+            f"{shift_id}"
+        ),
+        headers=operator_headers,
+    )
+
+    assert (
+        operator_shift_detail.status_code
+        == 200
+    )
+
+    # ============================================================
+    # Operator With shift_assignments.view Can View Assignments
+    # ============================================================
+
+    operator_assignment_list = client.get(
+        (
+            "/api/v1/admin/shift-assignments"
+            f"?user_id={employee_id}"
+            "&limit=100"
+        ),
+        headers=operator_headers,
+    )
+
+    assert (
+        operator_assignment_list.status_code
+        == 200
+    )
+
+    assert any(
+        item["id"] == assignment_id
+        for item
+        in operator_assignment_list
+        .json()["items"]
+    )
+
+    operator_assignment_detail = client.get(
+        (
+            "/api/v1/admin/shift-assignments/"
+            f"{assignment_id}"
+        ),
+        headers=operator_headers,
+    )
+
+    assert (
+        operator_assignment_detail.status_code
+        == 200
+    )
+
+    # ============================================================
+    # Operator With shift_overrides.view Can View Overrides
+    # ============================================================
+
+    operator_override_list = client.get(
+        (
+            "/api/v1/admin/shift-overrides"
+            f"?user_id={employee_id}"
+            "&start_date=2099-11-02"
+            "&end_date=2099-11-08"
+            "&limit=100"
+        ),
+        headers=operator_headers,
+    )
+
+    assert (
+        operator_override_list.status_code
+        == 200
+    )
+
+    assert any(
+        item["id"] == override_id
+        for item
+        in operator_override_list
+        .json()["items"]
+    )
+
+    operator_override_detail = client.get(
+        (
+            "/api/v1/admin/shift-overrides/"
+            f"{override_id}"
+        ),
+        headers=operator_headers,
+    )
+
+    assert (
+        operator_override_detail.status_code
+        == 200
+    )
+
+    # ============================================================
+    # Operator With shift_roster.view Can View Weekly Roster
+    # ============================================================
+
+    operator_roster = client.get(
+        (
+            "/api/v1/admin/shift-roster"
+            "?week_start=2099-11-05"
+        ),
+        headers=operator_headers,
+    )
+
+    assert (
+        operator_roster.status_code
+        == 200
+    )
+
+    assert (
+        operator_roster.json()["week_start"]
+        == "2099-11-02"
+    )
+
+    assert any(
+        item["user_id"] == employee_id
+        for item
+        in operator_roster.json()["operators"]
+    )
+
+    # ============================================================
+    # Employee Has No Shift View Permissions
+    # ============================================================
+
+    employee_shift_list = client.get(
+        "/api/v1/admin/shifts",
+        headers=employee_headers,
+    )
+
+    assert (
+        employee_shift_list.status_code
+        == 403
+    )
+
+    employee_assignment_list = client.get(
+        "/api/v1/admin/shift-assignments",
+        headers=employee_headers,
+    )
+
+    assert (
+        employee_assignment_list.status_code
+        == 403
+    )
+
+    employee_override_list = client.get(
+        "/api/v1/admin/shift-overrides",
+        headers=employee_headers,
+    )
+
+    assert (
+        employee_override_list.status_code
+        == 403
+    )
+
+    employee_roster = client.get(
+        (
+            "/api/v1/admin/shift-roster"
+            "?week_start=2099-11-05"
+        ),
+        headers=employee_headers,
+    )
+
+    assert (
+        employee_roster.status_code
+        == 403
+    )
+
+    # ============================================================
+    # Operator Cannot Manage Shifts Without shifts.manage
+    #
+    # access_page=admin must not bypass this permission.
+    # ============================================================
+
+    operator_create_shift = client.post(
+        "/api/v1/admin/shifts",
+        headers=operator_headers,
+        json={
+            "start_time": "10:00:00",
+            "end_time": "18:00:00",
+            "break_minutes": 30,
+            "description": (
+                "Unauthorized operator Shift create"
+            ),
+        },
+    )
+
+    assert (
+        operator_create_shift.status_code
+        == 403
+    )
+
+    operator_update_shift = client.patch(
+        (
+            "/api/v1/admin/shifts/"
+            f"{shift_id}"
+        ),
+        headers=operator_headers,
+        json={
+            "break_minutes": 45,
+        },
+    )
+
+    assert (
+        operator_update_shift.status_code
+        == 403
+    )
+
+    operator_delete_shift = client.delete(
+        (
+            "/api/v1/admin/shifts/"
+            f"{shift_id}"
+        ),
+        headers=operator_headers,
+    )
+
+    assert (
+        operator_delete_shift.status_code
+        == 403
+    )
+
+    # ============================================================
+    # Operator Cannot Manage Assignments Without
+    # shift_assignments.manage
+    # ============================================================
+
+    operator_create_assignment = client.post(
+        "/api/v1/admin/shift-assignments",
+        headers=operator_headers,
+        json={
+            "user_id": employee_id,
+            "shift_id": shift_id,
+            "effective_from": "2100-01-04",
+            "effective_to": "2100-01-10",
+            "monday_on": True,
+            "tuesday_on": True,
+            "wednesday_on": True,
+            "thursday_on": True,
+            "friday_on": True,
+            "saturday_on": False,
+            "sunday_on": False,
+        },
+    )
+
+    assert (
+        operator_create_assignment.status_code
+        == 403
+    )
+
+    operator_update_assignment = client.patch(
+        (
+            "/api/v1/admin/shift-assignments/"
+            f"{assignment_id}"
+        ),
+        headers=operator_headers,
+        json={
+            "sunday_on": True,
+        },
+    )
+
+    assert (
+        operator_update_assignment.status_code
+        == 403
+    )
+
+    operator_delete_assignment = client.delete(
+        (
+            "/api/v1/admin/shift-assignments/"
+            f"{assignment_id}"
+        ),
+        headers=operator_headers,
+    )
+
+    assert (
+        operator_delete_assignment.status_code
+        == 403
+    )
+
+    # ============================================================
+    # Operator Cannot Manage Overrides Without
+    # shift_overrides.manage
+    # ============================================================
+
+    operator_create_override = client.post(
+        "/api/v1/admin/shift-overrides",
+        headers=operator_headers,
+        json={
+            "user_id": employee_id,
+            "override_date": "2099-11-08",
+            "override_type": "off",
+            "shift_id": None,
+            "reason": (
+                "Unauthorized operator override create"
+            ),
+        },
+    )
+
+    assert (
+        operator_create_override.status_code
+        == 403
+    )
+
+    operator_update_override = client.patch(
+        (
+            "/api/v1/admin/shift-overrides/"
+            f"{override_id}"
+        ),
+        headers=operator_headers,
+        json={
+            "reason": (
+                "Unauthorized operator override update"
+            ),
+        },
+    )
+
+    assert (
+        operator_update_override.status_code
+        == 403
+    )
+
+    operator_delete_override = client.delete(
+        (
+            "/api/v1/admin/shift-overrides/"
+            f"{override_id}"
+        ),
+        headers=operator_headers,
+    )
+
+    assert (
+        operator_delete_override.status_code
+        == 403
+    )
+
+    # ============================================================
+    # Employee Cannot Manage Shift Administration
+    # ============================================================
+
+    employee_create_shift = client.post(
+        "/api/v1/admin/shifts",
+        headers=employee_headers,
+        json={
+            "start_time": "11:00:00",
+            "end_time": "19:00:00",
+            "break_minutes": 30,
+        },
+    )
+
+    assert (
+        employee_create_shift.status_code
+        == 403
+    )
+
+    employee_update_assignment = client.patch(
+        (
+            "/api/v1/admin/shift-assignments/"
+            f"{assignment_id}"
+        ),
+        headers=employee_headers,
+        json={
+            "friday_on": False,
+        },
+    )
+
+    assert (
+        employee_update_assignment.status_code
+        == 403
+    )
+
+    employee_delete_override = client.delete(
+        (
+            "/api/v1/admin/shift-overrides/"
+            f"{override_id}"
+        ),
+        headers=employee_headers,
+    )
+
+    assert (
+        employee_delete_override.status_code
+        == 403
+    )
 
 def test_shift_management_flow() -> None:
     # ============================================================
