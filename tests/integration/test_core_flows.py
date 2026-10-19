@@ -133,6 +133,21 @@ Authentication Permission Response flow
 - Operator receives only role-assigned permissions
 - Employee receives an empty permission list in the initial role mapping
 - access_page does not affect permissions
+
+Permission Management API flow
+------------------------------
+- Admin can list permission catalogue and read role permissions
+- Admin permissions are protected against replacement
+- Operator/Employee without permissions.view cannot read Permission Management
+- Operator/Employee without permissions.manage cannot update roles
+- Employee with access_page=admin still cannot use Permission Management
+- PUT validates unknown permission codes without changing existing grants
+- PUT de-duplicates codes and replaces the entire role mapping
+- Updated role permissions appear immediately in /auth/me and protected APIs
+- Actual changes generate audit events; rejected/no-op updates do not
+- No-op replacement does not change mapping row IDs
+- Operator with permissions.view but not permissions.manage can only read
+- Test restores initial role permissions after completing
 """
 
 from datetime import UTC, datetime, timedelta
@@ -140,6 +155,7 @@ from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 from fastapi.testclient import TestClient
+from sqlalchemy import func, select
 
 from app.core.security import hash_password
 from app.db.base import Base
@@ -148,6 +164,8 @@ from app.main import app
 from app.models.attendance import Attendance
 from app.models.permission import Permission, RolePermission
 from app.models.user import User
+from app.repositories.permissions import PermissionRepository
+from app.domain.enums import PermissionCode
 
 
 def test_employee_and_guest_core_flow() -> None:
@@ -7609,3 +7627,264 @@ def test_admin_guest_edit_delete_flow() -> None:
         ]
         == original_check_out_at
     )
+
+
+# ============================================================
+# Permission Management API RBAC and Replacement
+# ============================================================
+
+
+def test_permission_management_api_flow() -> None:
+    """Validate permission catalogue, role reads, grants and protections."""
+
+    Base.metadata.create_all(engine)
+    suffix = datetime.now(UTC).strftime("%Y%m%d%H%M%S%f")
+
+    credentials = {
+        "admin": (f"perm-admin-{suffix}", "Perm-admin-123"),
+        "operator": (f"perm-operator-{suffix}", "Perm-operator-123"),
+        "employee": (f"perm-employee-{suffix}", "Perm-employee-123"),
+    }
+
+    # Role grants are shared across all accounts of a role. Preserve
+    # pre-existing grants to avoid contaminating other integration tests.
+    original_grants: dict[str, list[int]] = {}
+    with SessionLocal() as db:
+        repo = PermissionRepository(db)
+        for role, (username, password) in credentials.items():
+            db.add(
+                User(
+                    employee_no=f"PM-{role.upper()}-{suffix}",
+                    username=username,
+                    full_name=f"Permission Management {role.title()}",
+                    department="Operations",
+                    position=role.title(),
+                    # Deliberate: UI page access must not grant permissions.
+                    access_page="admin",
+                    password_hash=hash_password(password),
+                    role=role,
+                    is_active=True,
+                )
+            )
+        db.flush()
+
+        for code in (
+            "permissions.view",
+            "permissions.manage",
+            "dashboard.view",
+            "guests.view",
+        ):
+            if repo.get_by_code(code) is None:
+                db.add(
+                    Permission(
+                        code=code,
+                        name=code.replace(".", " ").title(),
+                        description=f"Integration test permission: {code}",
+                    )
+                )
+        db.flush()
+
+        for role in ("operator", "employee"):
+            original_grants[role] = [
+                mapping.permission_id
+                for mapping in db.query(RolePermission)
+                .filter(RolePermission.role == role)
+                .all()
+            ]
+            repo.replace_role_permissions(role=role, permission_ids=[])
+        db.commit()
+
+    try:
+        client = TestClient(app)
+        headers: dict[str, dict[str, str]] = {}
+        for role, (username, password) in credentials.items():
+            login = client.post(
+                "/api/v1/auth/login",
+                json={"username": username, "password": password},
+            )
+            assert login.status_code == 200
+            headers[role] = {
+                "Authorization": f"Bearer {login.json()['access_token']}"
+            }
+            assert login.json()["user"]["access_page"] == "admin"
+
+        base = "/api/v1/admin/permissions"
+        operator_url = f"{base}/roles/operator"
+
+        # Find the registered SQLAlchemy audit table by its contract,
+        # without coupling this integration test to a table name.
+        audit_tables = [
+            table for table in Base.metadata.tables.values()
+            if {"event_type", "target_type", "target_id"}.issubset(
+                table.c.keys()
+            )
+        ]
+        assert len(audit_tables) == 1
+        audit_table = audit_tables[0]
+
+        def permission_change_audit_count() -> int:
+            with SessionLocal() as db:
+                return int(
+                    db.scalar(
+                        select(func.count()).select_from(audit_table).where(
+                            audit_table.c.event_type == "role_permissions.updated",
+                            audit_table.c.target_type == "role",
+                            audit_table.c.target_id == "operator",
+                        )
+                    ) or 0
+                )
+
+        initial_audit_count = permission_change_audit_count()
+
+        # Authentication and permission gates.
+        assert client.get(base).status_code == 401
+        for role in ("operator", "employee"):
+            assert client.get(base, headers=headers[role]).status_code == 403
+            assert (
+                client.get(operator_url, headers=headers[role]).status_code
+                == 403
+            )
+            assert (
+                client.put(
+                    operator_url,
+                    headers=headers[role],
+                    json={"permissions": ["dashboard.view"]},
+                ).status_code
+                == 403
+            )
+
+        # Admin can read all known definitions and role assignments.
+        catalogue = client.get(base, headers=headers["admin"])
+        assert catalogue.status_code == 200
+        by_code = {item["code"]: item for item in catalogue.json()}
+        for code in ("permissions.view", "permissions.manage", "dashboard.view"):
+            assert code in by_code
+            assert isinstance(by_code[code]["id"], int)
+            assert "name" in by_code[code]
+            assert "description" in by_code[code]
+
+        admin_role = client.get(f"{base}/roles/admin", headers=headers["admin"])
+        assert admin_role.status_code == 200
+        assert admin_role.json()["role"] == "admin"
+        assert set(admin_role.json()["permissions"]) == {
+            code.value for code in PermissionCode
+        }
+        assert (
+            client.get(f"{base}/roles/invalid", headers=headers["admin"])
+            .status_code == 422
+        )
+        protected_admin = client.put(
+            f"{base}/roles/admin",
+            headers=headers["admin"],
+            json={"permissions": []},
+        )
+        assert protected_admin.status_code == 409
+
+        before = client.get(operator_url, headers=headers["admin"])
+        assert before.status_code == 200
+        assert before.json() == {"role": "operator", "permissions": []}
+
+        # Unknown codes reject the entire replacement; nothing is saved.
+        rejected = client.put(
+            operator_url,
+            headers=headers["admin"],
+            json={"permissions": ["dashboard.view", "unknown.permission"]},
+        )
+        assert rejected.status_code == 422
+        assert (
+            client.get(operator_url, headers=headers["admin"])
+            .json()["permissions"] == []
+        )
+
+        # Duplicate input codes are deduplicated and all old grants replaced.
+        changed = client.put(
+            operator_url,
+            headers=headers["admin"],
+            json={"permissions": ["guests.view", "dashboard.view", "guests.view"]},
+        )
+        assert changed.status_code == 200
+        assert changed.json() == {
+            "role": "operator",
+            "permissions": ["dashboard.view", "guests.view"],
+        }
+        assert permission_change_audit_count() == initial_audit_count + 1
+        operator_me = client.get("/api/v1/auth/me", headers=headers["operator"])
+        assert operator_me.status_code == 200
+        assert operator_me.json()["permissions"] == [
+            "dashboard.view", "guests.view"
+        ]
+        assert (
+            client.get("/api/v1/admin/dashboard", headers=headers["operator"])
+            .status_code == 200
+        )
+        assert (
+            client.get("/api/v1/admin/guests", headers=headers["operator"])
+            .status_code == 200
+        )
+        assert client.get(base, headers=headers["operator"]).status_code == 403
+
+        with SessionLocal() as db:
+            first_ids = {
+                row.id for row in db.query(RolePermission)
+                .filter(RolePermission.role == "operator").all()
+            }
+        no_op = client.put(
+            operator_url,
+            headers=headers["admin"],
+            json={"permissions": ["dashboard.view", "guests.view"]},
+        )
+        assert no_op.status_code == 200
+        with SessionLocal() as db:
+            next_ids = {
+                row.id for row in db.query(RolePermission)
+                .filter(RolePermission.role == "operator").all()
+            }
+        assert next_ids == first_ids
+        assert permission_change_audit_count() == initial_audit_count + 1
+
+        # A read-only Permission Manager cannot update any role.
+        grant_read = client.put(
+            operator_url,
+            headers=headers["admin"],
+            json={"permissions": ["permissions.view"]},
+        )
+        assert grant_read.status_code == 200
+        assert permission_change_audit_count() == initial_audit_count + 2
+        assert client.get(base, headers=headers["operator"]).status_code == 200
+        assert (
+            client.get(operator_url, headers=headers["operator"])
+            .status_code == 200
+        )
+        assert (
+            client.put(
+                operator_url, headers=headers["operator"],
+                json={"permissions": ["permissions.manage"]},
+            ).status_code == 403
+        )
+
+        # Full replacement can also revoke every permission.
+        cleared = client.put(
+            operator_url,
+            headers=headers["admin"],
+            json={"permissions": []},
+        )
+        assert cleared.status_code == 200
+        assert cleared.json()["permissions"] == []
+        assert permission_change_audit_count() == initial_audit_count + 3
+        assert client.get(base, headers=headers["operator"]).status_code == 403
+        assert (
+            client.get("/api/v1/auth/me", headers=headers["operator"])
+            .json()["permissions"] == []
+        )
+
+    finally:
+        # Keep this test independent of all other RBAC tests and of
+        # permissions previously present in the persistent SQLite DB.
+        with SessionLocal() as db:
+            repo = PermissionRepository(db)
+            for role, permission_ids in original_grants.items():
+                repo.replace_role_permissions(
+                    role=role,
+                    permission_ids=permission_ids,
+                )
+            db.commit()
