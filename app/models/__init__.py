@@ -1,11 +1,7 @@
-"""ORM models.
-
-Importing this package registers all tables with SQLAlchemy metadata, which is
-required by Alembic autogeneration.
-"""
+"""ORM models registered with SQLAlchemy metadata for Alembic."""
 
 from app.models.active_attendance import ActiveAttendance
-from app.models.attendance import Attendance
+from app.models.attendance import Attendance, AttendanceWeeklyRemark
 from app.models.audit_event import AuditEvent
 from app.models.guest_visit import GuestVisit
 from app.models.leave_attachment import LeaveAttachment
@@ -18,10 +14,10 @@ from app.models.shift_assignment import ShiftAssignment
 from app.models.shift_day_override import ShiftDayOverride
 from app.models.user import User
 
-
 __all__ = [
     "ActiveAttendance",
     "Attendance",
+    "AttendanceWeeklyRemark",
     "AuditEvent",
     "GuestVisit",
     "LeaveAttachment",
