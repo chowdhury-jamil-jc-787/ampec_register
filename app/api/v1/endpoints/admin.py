@@ -1,4 +1,3 @@
-
 """Admin user management and staff monitoring endpoints."""
 
 from datetime import date, datetime, time, timedelta, timezone
@@ -11,7 +10,7 @@ from sqlalchemy import or_, select
 
 from app.api.deps import DBSession, PageLimit, require_permission
 from app.core.config import settings
-from app.domain.enums import AttendanceStatus, GuestStatus, PermissionCode
+from app.domain.enums import AttendanceStatus, GuestStatus, PermissionCode, UserRole
 from app.models.user import User
 from app.repositories.attendance import AttendanceRepository
 from app.repositories.guests import GuestRepository
@@ -82,7 +81,7 @@ def _dashboard_business_range_utc(business_date: date) -> tuple[datetime, dateti
     """Return DST-safe UTC-naive business-day boundaries."""
     business_timezone = _dashboard_business_timezone()
     business_start = datetime.combine(
-        business_date, time.min, tzinfo=business_timezone
+        business_date, time.min, tzinfo=business_timezone,
     )
     business_end = datetime.combine(
         business_date + timedelta(days=1),
@@ -158,24 +157,23 @@ def admin_dashboard(
     leave_repository = LeaveRequestRepository(db)
 
     total_clock_in_today = attendance_repository.count_clock_ins_on_business_day(
-        business_date=business_date
+        business_date=business_date,
     )
     total_clock_out_today = attendance_repository.count_clock_outs_on_business_day(
-        business_date=business_date
+        business_date=business_date,
     )
     guests_today = guest_repository.count_checked_in_between(
         start_at=business_start_at,
         end_at=business_end_at,
     )
     leave_today = leave_repository.count_approved_users_on_date(
-        leave_date=business_date
+        leave_date=business_date,
     )
     pending_leave_requests = leave_repository.count_pending_for_admin()
 
     attendance_rows = attendance_repository.list_sessions_clocked_in_on_business_day(
-        business_date=business_date
+        business_date=business_date,
     )
-
     attendance_user_ids = sorted({
         attendance.user_id for attendance in attendance_rows
     })
@@ -195,6 +193,7 @@ def admin_dashboard(
 
     for attendance in attendance_rows:
         user = attendance_user_by_id.get(attendance.user_id)
+
         if user is None or attendance.check_in_at is None:
             continue
 
@@ -233,7 +232,7 @@ def admin_dashboard(
     )
 
     approved_leave_rows = leave_repository.list_approved_on_date(
-        leave_date=business_date
+        leave_date=business_date,
     )
     leave_today_users: list[AdminDashboardLeaveToday] = []
     leave_user_ids_seen: set[int] = set()
@@ -243,10 +242,12 @@ def admin_dashboard(
             continue
 
         applicant = leave_request.applicant
+
         if applicant is None:
             continue
 
         leave_user_ids_seen.add(leave_request.user_id)
+
         leave_today_users.append(
             AdminDashboardLeaveToday(
                 leave_request_id=leave_request.id,
@@ -306,6 +307,7 @@ def admin_leave_calendar(
         )
 
     range_days = (end_date - start_date).days + 1
+
     if range_days > 366:
         raise HTTPException(
             status_code=422,
@@ -317,11 +319,11 @@ def admin_leave_calendar(
         start_date=start_date,
         end_date=end_date,
     )
-
     calendar_items: list[AdminLeaveCalendarItem] = []
 
     for leave_request, leave_request_date in calendar_rows:
         applicant = leave_request.applicant
+
         if applicant is None:
             continue
 
@@ -414,11 +416,7 @@ def list_users(
 
     return CursorPage[UserPublic](
         items=[UserPublic.model_validate(item) for item in items],
-        next_cursor=(
-            encode_cursor(items[-1].id)
-            if has_more and items
-            else None
-        ),
+        next_cursor=encode_cursor(items[-1].id) if has_more and items else None,
         has_more=has_more,
         limit=limit,
     )
@@ -450,6 +448,7 @@ def list_attendance(
                 status_code=422,
                 detail="end_date must be greater than or equal to start_date",
             )
+
         if (end_date - start_date).days > 365:
             raise HTTPException(
                 status_code=422,
@@ -468,11 +467,7 @@ def list_attendance(
 
     return CursorPage[AttendancePublic](
         items=[AttendancePublic.model_validate(item) for item in items],
-        next_cursor=(
-            encode_cursor(items[-1].id)
-            if has_more and items
-            else None
-        ),
+        next_cursor=encode_cursor(items[-1].id) if has_more and items else None,
         has_more=has_more,
         limit=limit,
     )
@@ -534,7 +529,7 @@ def admin_weekly_attendance_report(
         Query(description="Any Sydney date within the requested pay week."),
     ] = None,
 ) -> AdminWeeklyAttendanceReportResponse:
-    """Return Wednesday-Tuesday attendance, GPS, totals, and remarks."""
+    """Return Wednesday-Tuesday attendance, excluding administrator accounts."""
     tz = _dashboard_business_timezone()
     anchor = week_start or datetime.now(tz).date()
     first_day = anchor - timedelta(days=(anchor.weekday() - 2) % 7)
@@ -569,12 +564,17 @@ def admin_weekly_attendance_report(
     relevant_ids = {row.user_id for row in sessions}
     relevant_ids.update(remark_by_user)
 
+    # Exclude administrator accounts from the weekly timesheet.
+    # Active employees remain visible even without attendance.
+    # Inactive non-admin users remain visible when historical records exist.
     users_stmt = select(User).where(
+        User.role != UserRole.ADMIN.value,
         or_(
             User.is_active.is_(True),
             User.id.in_(relevant_ids),
-        )
+        ),
     )
+
     users = list(db.scalars(users_stmt))
     users.sort(
         key=lambda person: (
@@ -585,6 +585,7 @@ def admin_weekly_attendance_report(
     )
 
     sessions_by_user: dict[int, list] = {}
+
     for session in sessions:
         sessions_by_user.setdefault(session.user_id, []).append(session)
 
@@ -615,11 +616,13 @@ def admin_weekly_attendance_report(
                 else None
             )
             status_value = _dashboard_attendance_status(session.status)
+
             complete = (
                 status_value == "checked_out"
                 and checked_out is not None
                 and checked_out > checked_in
             )
+
             seconds = (
                 int((checked_out - checked_in).total_seconds())
                 if complete
@@ -647,6 +650,7 @@ def admin_weekly_attendance_report(
             )
 
             current_day.completed_seconds += seconds
+
             if not complete:
                 current_day.incomplete_count += 1
 
@@ -805,11 +809,7 @@ def list_guests(
 
     return CursorPage[GuestPublic](
         items=[GuestPublic.model_validate(item) for item in items],
-        next_cursor=(
-            encode_cursor(items[-1].id)
-            if has_more and items
-            else None
-        ),
+        next_cursor=encode_cursor(items[-1].id) if has_more and items else None,
         has_more=has_more,
         limit=limit,
     )
