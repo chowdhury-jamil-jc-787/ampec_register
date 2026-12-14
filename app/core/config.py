@@ -35,45 +35,18 @@ class Settings(BaseSettings):
     # MySQL / MariaDB
     # ============================================================
 
-    # DATABASE_URL is an optional override used mainly by CI.
     database_url: str | None = None
-
     db_host: str = "127.0.0.1"
-
-    db_port: int = Field(
-        default=3306,
-        ge=1,
-        le=65535,
-    )
-
+    db_port: int = Field(default=3306, ge=1, le=65535)
     db_name: str = "ampec_register"
     db_user: str = "ampec_register"
     db_password: str = ""
     db_charset: str = "utf8mb4"
 
-    db_pool_size: int = Field(
-        default=5,
-        ge=1,
-        le=50,
-    )
-
-    db_max_overflow: int = Field(
-        default=5,
-        ge=0,
-        le=100,
-    )
-
-    db_pool_timeout_seconds: int = Field(
-        default=30,
-        ge=1,
-        le=300,
-    )
-
-    db_pool_recycle_seconds: int = Field(
-        default=1800,
-        ge=60,
-        le=86400,
-    )
+    db_pool_size: int = Field(default=5, ge=1, le=50)
+    db_max_overflow: int = Field(default=5, ge=0, le=100)
+    db_pool_timeout_seconds: int = Field(default=30, ge=1, le=300)
+    db_pool_recycle_seconds: int = Field(default=1800, ge=60, le=86400)
 
     # ============================================================
     # JWT
@@ -84,50 +57,38 @@ class Settings(BaseSettings):
     jwt_issuer: str = "ampec-register"
     jwt_audience: str = "ampec-register-clients"
 
-    access_token_minutes: int = Field(
-        default=15,
-        ge=1,
-        le=1440,
-    )
-
-    refresh_token_days: int = Field(
-        default=30,
-        ge=1,
-        le=365,
-    )
-
-    guest_token_hours: int = Field(
-        default=12,
-        ge=1,
-        le=168,
-    )
+    access_token_minutes: int = Field(default=15, ge=1, le=1440)
+    refresh_token_days: int = Field(default=30, ge=1, le=365)
+    guest_token_hours: int = Field(default=12, ge=1, le=168)
 
     # ============================================================
-    # Geofence
+    # Geofence - AMPEC Office, Lidcombe, NSW, Australia
     # ============================================================
 
     geofence_enabled: bool = True
 
     ampec_latitude: float | None = Field(
-        default=None,
+        default=-33.844364166259766,
         ge=-90,
         le=90,
     )
 
     ampec_longitude: float | None = Field(
-        default=None,
+        default=151.04302978515625,
         ge=-180,
         le=180,
     )
 
+    # Maximum distance from the designated office location.
     geofence_radius_meters: float = Field(
-        default=200.0,
+        default=15.0,
         gt=0,
         le=5000,
     )
 
+    # Maximum acceptable GPS uncertainty reported by the device.
     max_gps_accuracy_meters: float | None = Field(
-        default=100.0,
+        default=15.0,
         gt=0,
         le=5000,
     )
@@ -136,22 +97,10 @@ class Settings(BaseSettings):
     # Business Timezone / HTTP / Proxy
     # ============================================================
 
-    # Attendance business-day decisions MUST use this timezone.
-    #
-    # Example:
-    #
-    # Employee Clock In:
-    #     13 Aug Australia/Sydney
-    #
-    # Employee does not Clock Out.
-    #
-    # On the next Australia/Sydney business day, the old attendance
-    # can be marked as:
-    #
-    #     missing_clock_out
-    #
-    # Device timezone and temporary development GPS location must
-    # not change attendance business-day calculation.
+    # Attendance business-day decisions MUST use Sydney time.
+    # Device timezone and development GPS location must not change
+    # attendance business-day calculations.
+
     business_timezone: str = "Australia/Sydney"
 
     cors_origins: str = "*"
@@ -168,9 +117,7 @@ class Settings(BaseSettings):
     # Distributed Rate Limiting
     # ============================================================
 
-    # Redis is optional for local/single-process use.
     redis_url: str | None = None
-
     rate_limit_enabled: bool = True
     rate_limit_fail_open: bool = True
 
@@ -220,21 +167,15 @@ class Settings(BaseSettings):
 
     @field_validator("jwt_secret_key")
     @classmethod
-    def validate_jwt_secret(
-        cls,
-        value: str,
-    ) -> str:
+    def validate_jwt_secret(cls, value: str) -> str:
         if len(value) < 32:
             raise ValueError(
                 "JWT_SECRET_KEY must be at least 32 characters"
             )
-
         return value
 
     @model_validator(mode="after")
-    def validate_geofence_coordinates(
-        self,
-    ) -> "Settings":
+    def validate_geofence_coordinates(self) -> "Settings":
         if (
             self.geofence_enabled
             and (
@@ -242,9 +183,6 @@ class Settings(BaseSettings):
                 or self.ampec_longitude is None
             )
         ):
-            # Development and CI can still start without a
-            # configured site when geofencing is explicitly
-            # disabled. Production must configure coordinates.
             if self.app_env.lower() == "production":
                 raise ValueError(
                     "AMPEC_LATITUDE and AMPEC_LONGITUDE are "
@@ -258,9 +196,7 @@ class Settings(BaseSettings):
     # ============================================================
 
     @property
-    def cors_origin_list(
-        self,
-    ) -> list[str]:
+    def cors_origin_list(self) -> list[str]:
         value = self.cors_origins.strip()
 
         if value == "*":
@@ -273,9 +209,7 @@ class Settings(BaseSettings):
         ]
 
     @property
-    def trusted_host_list(
-        self,
-    ) -> list[str]:
+    def trusted_host_list(self) -> list[str]:
         value = self.trusted_hosts.strip()
 
         if value == "*":
@@ -291,13 +225,8 @@ class Settings(BaseSettings):
     # Database URL
     # ============================================================
 
-    def sqlalchemy_url(
-        self,
-    ) -> str | URL:
-        """
-        Build a safe SQLAlchemy URL without manually URL-escaping
-        database passwords.
-        """
+    def sqlalchemy_url(self) -> str | URL:
+        """Build a safe SQLAlchemy database URL."""
 
         if self.database_url:
             return self.database_url
@@ -310,7 +239,7 @@ class Settings(BaseSettings):
             port=self.db_port,
             database=self.db_name,
             query={
-                "charset": self.db_charset
+                "charset": self.db_charset,
             },
         )
 
@@ -318,22 +247,17 @@ class Settings(BaseSettings):
     # Safe Diagnostics
     # ============================================================
 
-    def safe_summary(
-        self,
-    ) -> dict[str, Any]:
-        """
-        Return non-secret settings suitable for startup logs and
-        diagnostics.
-        """
+    def safe_summary(self) -> dict[str, Any]:
+        """Return non-secret settings suitable for startup logs."""
 
         return {
             "app_env": self.app_env,
             "api_v1_prefix": self.api_v1_prefix,
             "business_timezone": self.business_timezone,
             "geofence_enabled": self.geofence_enabled,
-            "redis_enabled": bool(
-                self.redis_url
-            ),
+            "geofence_radius_meters": self.geofence_radius_meters,
+            "max_gps_accuracy_meters": self.max_gps_accuracy_meters,
+            "redis_enabled": bool(self.redis_url),
             "db_pool_size": self.db_pool_size,
             "db_max_overflow": self.db_max_overflow,
         }
