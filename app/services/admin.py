@@ -1,9 +1,5 @@
-
-<<<<<<< Updated upstream
 """Administrator account management, attendance corrections, and weekly remarks."""
 
-=======
->>>>>>> Stashed changes
 from datetime import date, datetime, timezone
 
 from sqlalchemy.exc import IntegrityError
@@ -278,25 +274,14 @@ def admin_clock_out_attendance(
         db.rollback()
         raise
 
-<<<<<<< Updated upstream
 
 # Weekly remarks use string audit types; audit_events.event_type is String(80).
-=======
-# ============================================================
-# Weekly Attendance Remarks and Report Access
-# ============================================================
-
-# The audit_events.event_type column is a String(80), so the new event
-# identifiers can be introduced without a database enum migration or
-# changes to existing AuditEventType values.
->>>>>>> Stashed changes
 _WEEKLY_REMARK_CREATED = "attendance.weekly_remark.created"
 _WEEKLY_REMARK_UPDATED = "attendance.weekly_remark.updated"
 _WEEKLY_REMARK_DELETED = "attendance.weekly_remark.deleted"
 
 
 def _validate_pay_week_start(week_start_date: date) -> None:
-<<<<<<< Updated upstream
     if (
         not isinstance(week_start_date, date)
         or isinstance(week_start_date, datetime)
@@ -322,57 +307,6 @@ def _require_attendance_permission(
 
 def weekly_remark_to_response(remark: AttendanceWeeklyRemark) -> AdminAttendanceWeeklyRemarkResponse:
     """Convert UTC-naive MySQL timestamps to aware UTC API values."""
-=======
-    """Require the Wednesday beginning a Sydney pay cycle."""
-    if not isinstance(week_start_date, date) or isinstance(
-        week_start_date, datetime
-    ) or week_start_date.weekday() != 2:
-        raise AppError(
-            422,
-            "invalid_pay_week",
-            "week_start_date must be a Wednesday (Sydney local date)",
-        )
-
-
-def _require_attendance_permission(
-    db: Session,
-    *,
-    actor: User,
-    permission: PermissionCode,
-) -> None:
-    """Apply the same role-permission policy as require_permission().
-
-    Admin is a protected full-access role; other roles use the live
-    role_permissions mapping. The endpoint must ALSO use the standard
-    authentication and require_permission() dependencies.
-    """
-    if actor is None or not actor.is_active:
-        raise AppError(403, "insufficient_permissions", "Access denied")
-
-    if actor.role == UserRole.ADMIN.value:
-        return
-
-    allowed = PermissionRepository(db).role_has_permission(
-        role=actor.role,
-        permission_code=permission.value,
-    )
-    if not allowed:
-        raise AppError(
-            403,
-            "insufficient_permissions",
-            "You do not have permission to perform this action",
-        )
-
-
-def weekly_remark_to_response(
-    remark: AttendanceWeeklyRemark,
-) -> AdminAttendanceWeeklyRemarkResponse:
-    """Convert UTC-naive database timestamps to aware UTC API values.
-
-    AdminAttendanceWeeklyRemarkResponse requires AwareDatetime; returning
-    naive MySQL DATETIME values directly would cause a response 500.
-    """
->>>>>>> Stashed changes
     return AdminAttendanceWeeklyRemarkResponse(
         id=remark.id,
         user_id=remark.user_id,
@@ -386,33 +320,15 @@ def weekly_remark_to_response(
 
 
 def list_weekly_attendance_remarks(
-<<<<<<< Updated upstream
     db: Session, *, week_start_date: date, actor: User,
 ) -> list[AdminAttendanceWeeklyRemarkResponse]:
     _require_attendance_permission(db, actor=actor, permission=PermissionCode.ATTENDANCE_VIEW)
     _validate_pay_week_start(week_start_date)
     entries = AttendanceRepository(db).list_weekly_remarks(week_start_date=week_start_date)
-=======
-    db: Session,
-    *,
-    week_start_date: date,
-    actor: User,
-) -> list[AdminAttendanceWeeklyRemarkResponse]:
-    """List all manually entered remarks for a Wednesday-Tuesday week."""
-    _require_attendance_permission(
-        db, actor=actor, permission=PermissionCode.ATTENDANCE_VIEW
-    )
-    _validate_pay_week_start(week_start_date)
-
-    entries = AttendanceRepository(db).list_weekly_remarks(
-        week_start_date=week_start_date
-    )
->>>>>>> Stashed changes
     return [weekly_remark_to_response(entry) for entry in entries]
 
 
 def list_weekly_attendance_sessions(
-<<<<<<< Updated upstream
     db: Session, *, week_start_date: date, actor: User, user_id: int | None = None,
 ) -> list[Attendance]:
     """Read the seven Sydney pay-week dates without modifying attendance."""
@@ -422,36 +338,10 @@ def list_weekly_attendance_sessions(
         raise AppError(422, "invalid_user_id", "user_id must be positive")
     return AttendanceRepository(db).list_for_pay_week(
         week_start_date=week_start_date, user_id=user_id,
-=======
-    db: Session,
-    *,
-    week_start_date: date,
-    actor: User,
-    user_id: int | None = None,
-) -> list[Attendance]:
-    """Fetch all sessions for the selected seven-day pay week.
-
-    The endpoint/report layer can group by employee and Sydney date to
-    produce the five workday columns and a separate weekend breakdown.
-    Incomplete sessions remain incomplete; no hours or GPS data are
-    fabricated. This method does not alter existing attendance rows.
-    """
-    _require_attendance_permission(
-        db, actor=actor, permission=PermissionCode.ATTENDANCE_VIEW
-    )
-    _validate_pay_week_start(week_start_date)
-    if user_id is not None and user_id < 1:
-        raise AppError(422, "invalid_user_id", "user_id must be positive")
-
-    return AttendanceRepository(db).list_for_pay_week(
-        week_start_date=week_start_date,
-        user_id=user_id,
->>>>>>> Stashed changes
     )
 
 
 def save_weekly_attendance_remark(
-<<<<<<< Updated upstream
     db: Session, *, payload: AdminAttendanceWeeklyRemarkUpsertRequest,
     actor: User, context: AuditContext,
 ) -> AdminAttendanceWeeklyRemarkResponse:
@@ -467,55 +357,13 @@ def save_weekly_attendance_remark(
         employee = UserRepository(db).get_by_id_for_update(payload.user_id)
         if employee is None:
             raise AppError(404, "user_not_found", "Employee was not found")
-=======
-    db: Session,
-    *,
-    payload: AdminAttendanceWeeklyRemarkUpsertRequest,
-    actor: User,
-    context: AuditContext,
-) -> AdminAttendanceWeeklyRemarkResponse:
-    """Create/update a weekly remark atomically with its audit entry.
-
-    Locking the employee row serializes concurrent writes for a given
-    employee in InnoDB; a unique key also prevents duplicate week rows.
-    An unchanged remark is a no-op and does not create a false audit event.
-    """
-    _require_attendance_permission(
-        db, actor=actor, permission=PermissionCode.ATTENDANCE_MANAGE
-    )
-    _validate_pay_week_start(payload.week_start_date)
-
-    normalized = payload.remarks.strip()
-    if not normalized or len(normalized) > 5000:
-        raise AppError(
-            422,
-            "invalid_weekly_remark",
-            "remarks must contain between 1 and 5000 characters",
-        )
-
-    try:
-        employee = UserRepository(db).get_by_id_for_update(payload.user_id)
-        if employee is None:
-            raise AppError(
-                404,
-                "user_not_found",
-                "Employee was not found",
-            )
-
->>>>>>> Stashed changes
         repository = AttendanceRepository(db)
         previous = repository.get_weekly_remark(
             user_id=payload.user_id,
             week_start_date=payload.week_start_date,
             for_update=True,
         )
-<<<<<<< Updated upstream
         if previous is not None and previous.remarks == normalized:
-=======
-
-        if previous is not None and previous.remarks == normalized:
-            # Release the row lock and preserve the existing editor details.
->>>>>>> Stashed changes
             result = weekly_remark_to_response(previous)
             db.rollback()
             return result
@@ -527,18 +375,9 @@ def save_weekly_attendance_remark(
             remarks=normalized,
             actor_id=actor.id,
         )
-<<<<<<< Updated upstream
         record_event(
             db,
             event_type=_WEEKLY_REMARK_CREATED if was_created else _WEEKLY_REMARK_UPDATED,
-=======
-
-        record_event(
-            db,
-            event_type=(
-                _WEEKLY_REMARK_CREATED if was_created else _WEEKLY_REMARK_UPDATED
-            ),
->>>>>>> Stashed changes
             context=context,
             actor_user_id=actor.id,
             actor_type="user",
@@ -550,35 +389,18 @@ def save_weekly_attendance_remark(
                 "week_start_date": payload.week_start_date.isoformat(),
                 "action": "created" if was_created else "updated",
                 "remark_length": len(normalized),
-<<<<<<< Updated upstream
             },
         )
         db.commit()
         db.refresh(remark)
         return weekly_remark_to_response(remark)
-=======
-                # The remark text may contain private payroll/leave information.
-                # Do not duplicate sensitive free text in the permanent audit log.
-            },
-        )
-
-        db.commit()
-        db.refresh(remark)
-        return weekly_remark_to_response(remark)
-
->>>>>>> Stashed changes
     except AppError:
         db.rollback()
         raise
     except IntegrityError as exc:
         db.rollback()
         raise AppError(
-<<<<<<< Updated upstream
             409, "weekly_remark_conflict",
-=======
-            409,
-            "weekly_remark_conflict",
->>>>>>> Stashed changes
             "A concurrent remark update was detected; reload and retry",
         ) from exc
     except Exception:
@@ -587,29 +409,11 @@ def save_weekly_attendance_remark(
 
 
 def delete_weekly_attendance_remark(
-<<<<<<< Updated upstream
     db: Session, *, user_id: int, week_start_date: date, actor: User,
     context: AuditContext,
 ) -> bool:
     """Delete a weekly remark idempotently without changing attendance."""
     _require_attendance_permission(db, actor=actor, permission=PermissionCode.ATTENDANCE_MANAGE)
-=======
-    db: Session,
-    *,
-    user_id: int,
-    week_start_date: date,
-    actor: User,
-    context: AuditContext,
-) -> bool:
-    """Remove one employee's saved weekly remark and audit the deletion.
-
-    Returns False when no remark exists (idempotent); this never changes
-    clock-in/out data or other employees' notes.
-    """
-    _require_attendance_permission(
-        db, actor=actor, permission=PermissionCode.ATTENDANCE_MANAGE
-    )
->>>>>>> Stashed changes
     _validate_pay_week_start(week_start_date)
     if user_id < 1:
         raise AppError(422, "invalid_user_id", "user_id must be positive")
@@ -618,34 +422,15 @@ def delete_weekly_attendance_remark(
         employee = UserRepository(db).get_by_id_for_update(user_id)
         if employee is None:
             raise AppError(404, "user_not_found", "Employee was not found")
-<<<<<<< Updated upstream
         repository = AttendanceRepository(db)
         existing = repository.get_weekly_remark(
             user_id=user_id, week_start_date=week_start_date, for_update=True,
-=======
-
-        repository = AttendanceRepository(db)
-        existing = repository.get_weekly_remark(
-            user_id=user_id,
-            week_start_date=week_start_date,
-            for_update=True,
->>>>>>> Stashed changes
         )
         if existing is None:
             db.rollback()
             return False
-<<<<<<< Updated upstream
         remark_id = existing.id
         repository.delete_weekly_remark(user_id=user_id, week_start_date=week_start_date)
-=======
-
-        remark_id = existing.id
-        repository.delete_weekly_remark(
-            user_id=user_id,
-            week_start_date=week_start_date,
-        )
-
->>>>>>> Stashed changes
         record_event(
             db,
             event_type=_WEEKLY_REMARK_DELETED,
@@ -663,28 +448,15 @@ def delete_weekly_attendance_remark(
         )
         db.commit()
         return True
-<<<<<<< Updated upstream
-=======
-
->>>>>>> Stashed changes
     except AppError:
         db.rollback()
         raise
     except IntegrityError as exc:
         db.rollback()
         raise AppError(
-<<<<<<< Updated upstream
             409, "weekly_remark_conflict",
-=======
-            409,
-            "weekly_remark_conflict",
->>>>>>> Stashed changes
             "The remark could not be deleted due to a database conflict",
         ) from exc
     except Exception:
         db.rollback()
         raise
-<<<<<<< Updated upstream
-=======
-
->>>>>>> Stashed changes

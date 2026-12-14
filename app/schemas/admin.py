@@ -8,7 +8,11 @@ from app.domain.leave_enums import LeaveType
 from app.schemas.common import APIModel
 
 
+# ============================================================
 # User Management
+# ============================================================
+
+
 class UserCreateRequest(APIModel):
     employee_no: str = Field(min_length=1, max_length=50)
     username: str = Field(min_length=3, max_length=100, pattern=r"^[A-Za-z0-9._-]+$")
@@ -32,7 +36,11 @@ class UserUpdateRequest(APIModel):
     password: str | None = Field(default=None, min_length=12, max_length=256)
 
 
+# ============================================================
 # Administrator Attendance Correction
+# ============================================================
+
+
 class AdminAttendanceClockOutRequest(APIModel):
     """Manual clock-out or historical missing clock-out correction."""
 
@@ -45,6 +53,7 @@ class AdminAttendanceClockOutRequest(APIModel):
             "uses the current server time."
         ),
     )
+
     reason: str = Field(
         min_length=3,
         max_length=500,
@@ -56,87 +65,11 @@ class AdminAttendanceClockOutRequest(APIModel):
     )
 
 
-<<<<<<< Updated upstream
+# ============================================================
 # Legacy Dashboard Active Attendance
-=======
-# ============================================================
-# Weekly Attendance Remarks (Wednesday-Tuesday Pay Cycle)
 # ============================================================
 
 
-class AdminAttendanceWeeklyRemarkUpsertRequest(APIModel):
-    """Create or update one employee's manual remarks for a pay week.
-
-    Pass the Wednesday of the pay cycle in Australia/Sydney local dates.
-    Send a DELETE request to the remarks endpoint to remove an existing note;
-    a blank remarks string is not treated as a valid save.
-
-    Remarks are informational and never alter calculated attendance hours.
-    """
-
-    user_id: int = Field(
-        ge=1,
-        description="Employee receiving the weekly remark.",
-    )
-
-    week_start_date: date = Field(
-        description="Wednesday (Sydney local date) starting the pay week.",
-    )
-
-    remarks: str = Field(
-        min_length=1,
-        max_length=5000,
-        description="Administrator-entered weekly payroll/attendance notes.",
-    )
-
-    @field_validator("week_start_date")
-    @classmethod
-    def validate_week_start_is_wednesday(cls, value: date) -> date:
-        if value.weekday() != 2:
-            raise ValueError(
-                "week_start_date must be a Wednesday "
-                "(Australia/Sydney local calendar date)."
-            )
-        return value
-
-
-class AdminAttendanceWeeklyRemarkResponse(APIModel):
-    """One saved weekly remark with its creator/editor audit references."""
-
-    id: int = Field(ge=1)
-    user_id: int = Field(ge=1)
-    week_start_date: date
-    remarks: str
-    created_by: int | None = Field(default=None, ge=1)
-    updated_by: int | None = Field(default=None, ge=1)
-    created_at: AwareDatetime
-    updated_at: AwareDatetime
-
-
-class AdminAttendanceWeeklyRemarksResponse(APIModel):
-    """All employee remarks for a selected Wednesday-Tuesday pay week."""
-
-    week_start_date: date
-    items: list[AdminAttendanceWeeklyRemarkResponse] = Field(
-        default_factory=list,
-    )
-
-
-# ============================================================
-# Legacy Dashboard Active Attendance Item
-#
-# Temporarily retained because the existing admin endpoint still
-# imports this class.
-#
-# The endpoint will be updated next to use:
-#
-#     AdminDashboardAttendanceSession
-#
-# instead.
-# ============================================================
-
-
->>>>>>> Stashed changes
 class AdminDashboardActiveAttendance(APIModel):
     """Retained for backwards compatibility."""
 
@@ -149,7 +82,11 @@ class AdminDashboardActiveAttendance(APIModel):
     elapsed_seconds: int = Field(ge=0)
 
 
+# ============================================================
 # Dashboard Today's Attendance
+# ============================================================
+
+
 class AdminDashboardAttendanceSession(APIModel):
     """One attendance session belonging to the current business date."""
 
@@ -160,9 +97,14 @@ class AdminDashboardAttendanceSession(APIModel):
     full_name: str = Field(min_length=1, max_length=200)
     department: str | None = Field(default=None, max_length=100)
     position: str | None = Field(default=None, max_length=150)
+
     check_in_at: AwareDatetime
     check_out_at: AwareDatetime | None = None
-    status: str = Field(pattern=r"^(checked_in|checked_out|missing_clock_out)$")
+
+    status: str = Field(
+        pattern=r"^(checked_in|checked_out|missing_clock_out)$",
+    )
+
     duration_seconds: int = Field(
         ge=0,
         description=(
@@ -173,7 +115,11 @@ class AdminDashboardAttendanceSession(APIModel):
     )
 
 
+# ============================================================
 # Dashboard Approved Leave Today
+# ============================================================
+
+
 class AdminDashboardLeaveToday(APIModel):
     """Employee with approved leave on the current business date."""
 
@@ -184,14 +130,20 @@ class AdminDashboardLeaveToday(APIModel):
     full_name: str = Field(min_length=1, max_length=200)
     department: str | None = Field(default=None, max_length=100)
     position: str | None = Field(default=None, max_length=150)
+
     leave_type: LeaveType
     other_leave_type: str | None = Field(default=None, max_length=150)
+
     start_date: date
     end_date: date
     total_days: int = Field(ge=1)
 
 
+# ============================================================
 # Administrator Dashboard Response
+# ============================================================
+
+
 class AdminDashboardResponse(APIModel):
     """Business-date KPIs, attendance sessions, and approved leave."""
 
@@ -213,23 +165,62 @@ class AdminDashboardResponse(APIModel):
         ),
     )
 
-    today_attendance: list[AdminDashboardAttendanceSession] = Field(default_factory=list)
-    leave_today_users: list[AdminDashboardLeaveToday] = Field(default_factory=list)
-
-
-# Weekly Attendance Remarks
-class AdminAttendanceWeeklyRemarkUpsertRequest(APIModel):
-    """Create or update an employee's remark for a Sydney payroll week."""
-
-    user_id: int = Field(ge=1)
-    week_start_date: date = Field(
-        description="Wednesday starting the Wednesday-Tuesday Sydney payroll week.",
+    today_attendance: list[AdminDashboardAttendanceSession] = Field(
+        default_factory=list,
     )
+
+    leave_today_users: list[AdminDashboardLeaveToday] = Field(
+        default_factory=list,
+    )
+
+
+# ============================================================
+# Weekly Attendance Remarks
+# Wednesday-Tuesday Pay Cycle - Australia/Sydney
+# ============================================================
+
+
+class AdminAttendanceWeeklyRemarkUpsertRequest(APIModel):
+    """Create or update one employee's manual remarks for a pay week.
+
+    Pass the Wednesday of the pay cycle in Australia/Sydney local dates.
+    Send a DELETE request to the remarks endpoint to remove an existing note;
+    a blank remarks string is not treated as a valid save.
+
+    Remarks are informational and never alter calculated attendance hours.
+    """
+
+    user_id: int = Field(
+        ge=1,
+        description="Employee receiving the weekly remark.",
+    )
+
+    week_start_date: date = Field(
+        description=(
+            "Wednesday starting the Wednesday-Tuesday "
+            "Sydney payroll week."
+        ),
+    )
+
     remarks: str = Field(
         min_length=1,
         max_length=5000,
-        description="Administrator remarks for the selected employee and payroll week.",
+        description=(
+            "Administrator remarks for the selected employee "
+            "and payroll week."
+        ),
     )
+
+    @field_validator("week_start_date")
+    @classmethod
+    def validate_week_start_is_wednesday(cls, value: date) -> date:
+        if value.weekday() != 2:
+            raise ValueError(
+                "week_start_date must be a Wednesday "
+                "(Australia/Sydney local calendar date)."
+            )
+
+        return value
 
 
 class AdminAttendanceWeeklyRemarkResponse(APIModel):
@@ -237,10 +228,17 @@ class AdminAttendanceWeeklyRemarkResponse(APIModel):
 
     id: int = Field(ge=1)
     user_id: int = Field(ge=1)
+
     week_start_date: date
-    remarks: str = Field(min_length=1, max_length=5000)
+
+    remarks: str = Field(
+        min_length=1,
+        max_length=5000,
+    )
+
     created_by: int | None = Field(default=None, ge=1)
     updated_by: int | None = Field(default=None, ge=1)
+
     created_at: AwareDatetime
     updated_at: AwareDatetime
 
@@ -249,4 +247,7 @@ class AdminAttendanceWeeklyRemarksResponse(APIModel):
     """All stored employee remarks for the selected payroll week."""
 
     week_start_date: date
-    items: list[AdminAttendanceWeeklyRemarkResponse] = Field(default_factory=list)
+
+    items: list[AdminAttendanceWeeklyRemarkResponse] = Field(
+        default_factory=list,
+    )
