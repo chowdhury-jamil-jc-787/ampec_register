@@ -1,4 +1,13 @@
+<<<<<<< Updated upstream
 """ORM models registered with SQLAlchemy metadata for Alembic."""
+=======
+
+"""ORM models.
+
+Importing this package registers all tables with SQLAlchemy metadata, which is
+required by Alembic autogeneration.
+"""
+>>>>>>> Stashed changes
 
 from app.models.active_attendance import ActiveAttendance
 from app.models.attendance import Attendance, AttendanceWeeklyRemark

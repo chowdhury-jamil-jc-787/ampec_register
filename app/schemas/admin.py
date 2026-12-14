@@ -2,7 +2,7 @@
 
 from datetime import date
 
-from pydantic import AwareDatetime, EmailStr, Field
+from pydantic import AwareDatetime, EmailStr, Field, field_validator
 
 from app.domain.leave_enums import LeaveType
 from app.schemas.common import APIModel
@@ -56,7 +56,87 @@ class AdminAttendanceClockOutRequest(APIModel):
     )
 
 
+<<<<<<< Updated upstream
 # Legacy Dashboard Active Attendance
+=======
+# ============================================================
+# Weekly Attendance Remarks (Wednesday-Tuesday Pay Cycle)
+# ============================================================
+
+
+class AdminAttendanceWeeklyRemarkUpsertRequest(APIModel):
+    """Create or update one employee's manual remarks for a pay week.
+
+    Pass the Wednesday of the pay cycle in Australia/Sydney local dates.
+    Send a DELETE request to the remarks endpoint to remove an existing note;
+    a blank remarks string is not treated as a valid save.
+
+    Remarks are informational and never alter calculated attendance hours.
+    """
+
+    user_id: int = Field(
+        ge=1,
+        description="Employee receiving the weekly remark.",
+    )
+
+    week_start_date: date = Field(
+        description="Wednesday (Sydney local date) starting the pay week.",
+    )
+
+    remarks: str = Field(
+        min_length=1,
+        max_length=5000,
+        description="Administrator-entered weekly payroll/attendance notes.",
+    )
+
+    @field_validator("week_start_date")
+    @classmethod
+    def validate_week_start_is_wednesday(cls, value: date) -> date:
+        if value.weekday() != 2:
+            raise ValueError(
+                "week_start_date must be a Wednesday "
+                "(Australia/Sydney local calendar date)."
+            )
+        return value
+
+
+class AdminAttendanceWeeklyRemarkResponse(APIModel):
+    """One saved weekly remark with its creator/editor audit references."""
+
+    id: int = Field(ge=1)
+    user_id: int = Field(ge=1)
+    week_start_date: date
+    remarks: str
+    created_by: int | None = Field(default=None, ge=1)
+    updated_by: int | None = Field(default=None, ge=1)
+    created_at: AwareDatetime
+    updated_at: AwareDatetime
+
+
+class AdminAttendanceWeeklyRemarksResponse(APIModel):
+    """All employee remarks for a selected Wednesday-Tuesday pay week."""
+
+    week_start_date: date
+    items: list[AdminAttendanceWeeklyRemarkResponse] = Field(
+        default_factory=list,
+    )
+
+
+# ============================================================
+# Legacy Dashboard Active Attendance Item
+#
+# Temporarily retained because the existing admin endpoint still
+# imports this class.
+#
+# The endpoint will be updated next to use:
+#
+#     AdminDashboardAttendanceSession
+#
+# instead.
+# ============================================================
+
+
+>>>>>>> Stashed changes
 class AdminDashboardActiveAttendance(APIModel):
     """Retained for backwards compatibility."""
 

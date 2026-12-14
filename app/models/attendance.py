@@ -1,10 +1,45 @@
+<<<<<<< Updated upstream
+=======
+
+"""Immutable-ish employee attendance history.
+>>>>>>> Stashed changes
 
 """Permanent employee attendance history and weekly administrator remarks."""
 
+<<<<<<< Updated upstream
 from datetime import date, datetime
 from decimal import Decimal
 
 from sqlalchemy import Date, ForeignKey, Index, Numeric, String, Text, UniqueConstraint
+=======
+- Clock In creates a new attendance row.
+- Normal Clock Out completes that same row.
+- If the employee forgets to Clock Out and returns on a later business
+  day, the row remains incomplete and its status becomes
+  ``missing_clock_out``.
+- An administrator can later provide the correct Clock Out time and
+  change the status to ``checked_out``.
+- An administrator may also Clock Out a currently active employee.
+- The separate ``active_attendance`` table provides a database-enforced
+  single current session per employee without relying on a MySQL partial
+  unique index.
+
+Attendance history rows are never deleted or merged.
+"""
+
+from datetime import date, datetime
+from decimal import Decimal
+
+from sqlalchemy import (
+    Date,
+    ForeignKey,
+    Index,
+    Numeric,
+    String,
+    Text,
+    UniqueConstraint,
+)
+>>>>>>> Stashed changes
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
@@ -97,3 +132,107 @@ class AttendanceWeeklyRemark(BigIntPrimaryKeyMixin, TimestampMixin, Base):
         ),
         nullable=True,
     )
+<<<<<<< Updated upstream
+=======
+
+    check_in_distance: Mapped[Decimal] = mapped_column(
+        Numeric(10, 2),
+        nullable=False,
+    )
+
+    # ============================================================
+    # Clock Out GPS
+    # ============================================================
+
+    # These fields may remain NULL when:
+    #
+    # - employee forgot to Clock Out, or
+    # - administrator manually Clocked Out/corrected attendance.
+    #
+    # We intentionally do not invent GPS coordinates for an
+    # administrator action.
+
+    check_out_latitude: Mapped[Decimal | None] = mapped_column(
+        Numeric(10, 7),
+        nullable=True,
+    )
+
+    check_out_longitude: Mapped[Decimal | None] = mapped_column(
+        Numeric(11, 7),
+        nullable=True,
+    )
+
+    check_out_accuracy: Mapped[Decimal | None] = mapped_column(
+        Numeric(10, 2),
+        nullable=True,
+    )
+
+    check_out_distance: Mapped[Decimal | None] = mapped_column(
+        Numeric(10, 2),
+        nullable=True,
+    )
+
+
+# ================================================================
+# Weekly Attendance Remarks
+# ================================================================
+
+class AttendanceWeeklyRemark(
+    BigIntPrimaryKeyMixin,
+    TimestampMixin,
+    Base,
+):
+    """One administrator-entered remark per employee and pay week.
+
+    The week starts on Wednesday and ends on Tuesday (Sydney calendar).
+    Date validation belongs in the API/service layer.
+    Remarks are informational and do not change attendance or payroll hours.
+    """
+
+    __tablename__ = "attendance_weekly_remarks"
+
+    __table_args__ = (
+        UniqueConstraint(
+            "user_id",
+            "week_start_date",
+            name="uq_attendance_weekly_remarks_user_week",
+        ),
+        Index(
+            "ix_attendance_weekly_remarks_week_user",
+            "week_start_date",
+            "user_id",
+        ),
+        {
+            "mysql_engine": "InnoDB",
+            "mysql_charset": "utf8mb4",
+        },
+    )
+
+    user_id: Mapped[int] = mapped_column(
+        BIGINT,
+        ForeignKey("users.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+
+    week_start_date: Mapped[date] = mapped_column(
+        Date,
+        nullable=False,
+    )
+
+    remarks: Mapped[str] = mapped_column(
+        Text,
+        nullable=False,
+    )
+
+    created_by: Mapped[int | None] = mapped_column(
+        BIGINT,
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+
+    updated_by: Mapped[int | None] = mapped_column(
+        BIGINT,
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+>>>>>>> Stashed changes

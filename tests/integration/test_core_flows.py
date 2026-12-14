@@ -7888,3 +7888,499 @@ def test_permission_management_api_flow() -> None:
                     permission_ids=permission_ids,
                 )
             db.commit()
+
+
+# ================================================================
+# Weekly attendance / Wednesday-to-Tuesday pay-cycle integration
+# ================================================================
+# The existing tests above are intentionally left unchanged.
+# These tests exercise the real FastAPI endpoints against SQLite,
+# without mocking the report service or attendance repository.
+
+
+def _weekly_test_user(db, *, suffix: str, name: str, role: str) -> User:
+    """Create a uniquely identified test account for one isolated scenario."""
+    person = User(
+        employee_no=f"WEEK-{role.upper()}-{suffix}",
+        username=f"week-{role}-{suffix}",
+        full_name=name,
+        department="Weekly Report QA",
+        position="Tester",
+        access_page="admin" if role != "employee" else "employee",
+        password_hash=hash_password("Weekly-test-password-123"),
+        role=role,
+        is_active=True,
+    )
+    db.add(person)
+    db.flush()
+    return person
+
+
+def _weekly_test_headers(client: TestClient, username: str) -> dict[str, str]:
+    response = client.post(
+        "/api/v1/auth/login",
+        json={"username": username, "password": "Weekly-test-password-123"},
+    )
+    assert response.status_code == 200, response.text
+    return {"Authorization": f"Bearer {response.json()['access_token']}"}
+
+
+def _weekly_utc_naive(
+    year: int, month: int, day: int, hour: int, minute: int = 0,
+) -> datetime:
+    """Convert Sydney wall-clock time into the database's naive UTC."""
+    return (
+        datetime(year, month, day, hour, minute, tzinfo=ZoneInfo("Australia/Sydney"))
+        .astimezone(UTC)
+        .replace(tzinfo=None)
+    )
+
+
+def _weekly_test_session(
+    *, user_id: int, on: tuple[int, int, int, int, int],
+    off: tuple[int, int, int, int, int] | None,
+    in_distance: str = "42.50", out_distance: str | None = "36.25",
+) -> Attendance:
+    return Attendance(
+        user_id=user_id,
+        status="checked_out" if off is not None else "missing_clock_out",
+        check_in_at=_weekly_utc_naive(*on),
+        check_out_at=_weekly_utc_naive(*off) if off else None,
+        check_in_latitude=Decimal("-33.8688000"),
+        check_in_longitude=Decimal("151.2093000"),
+        check_in_distance=Decimal(in_distance),
+        check_out_latitude=Decimal("-33.8688000") if off else None,
+        check_out_longitude=Decimal("151.2093000") if off else None,
+        check_out_distance=Decimal(out_distance) if off and out_distance else None,
+    )
+
+
+def test_admin_weekly_attendance_report_and_date_filters() -> None:
+    """Verify full pay week, times, GPS distances, totals and pagination."""
+    Base.metadata.create_all(engine)
+    suffix = datetime.now(UTC).strftime("%Y%m%d%H%M%S%f")
+    with SessionLocal() as db:
+        manager = _weekly_test_user(
+            db, suffix=f"manager-{suffix}", name="Weekly Timesheet Admin", role="admin",
+        )
+        worker = _weekly_test_user(
+            db, suffix=f"worker-{suffix}", name="Weekly Timesheet Employee", role="employee",
+        )
+        former = _weekly_test_user(
+            db, suffix=f"former-{suffix}", name="Former Timesheet Employee", role="employee",
+        )
+        former.is_active = False
+        manager_username = manager.username
+        worker_username = worker.username
+        worker_id, former_id = worker.id, former.id
+
+        sessions = [
+            # A session from before the pay week must NOT be returned.
+            _weekly_test_session(
+                user_id=worker_id,
+                on=(2026, 11, 17, 10, 0), off=(2026, 11, 17, 11, 0),
+            ),
+            # Sydney Wednesday midnight (UTC is still Tuesday).
+            _weekly_test_session(
+                user_id=worker_id,
+                on=(2026, 11, 18, 0, 5), off=(2026, 11, 18, 0, 35),
+                in_distance="13.20", out_distance="15.70",
+            ),
+            # Multiple completed sessions on the same business day.
+            _weekly_test_session(
+                user_id=worker_id,
+                on=(2026, 11, 18, 8, 0), off=(2026, 11, 18, 10, 0),
+                in_distance="75.50", out_distance="65.25",
+            ),
+            _weekly_test_session(
+                user_id=worker_id,
+                on=(2026, 11, 18, 11, 0), off=(2026, 11, 18, 12, 30),
+            ),
+            _weekly_test_session(
+                user_id=worker_id,
+                on=(2026, 11, 19, 8, 0), off=None,
+                in_distance="24.00", out_distance=None,
+            ),
+            _weekly_test_session(
+                user_id=worker_id,
+                on=(2026, 11, 20, 9, 0), off=(2026, 11, 20, 17, 0),
+            ),
+            _weekly_test_session(
+                user_id=worker_id,
+                on=(2026, 11, 21, 9, 0), off=(2026, 11, 21, 12, 0),
+            ),
+            _weekly_test_session(
+                user_id=worker_id,
+                on=(2026, 11, 24, 8, 0), off=(2026, 11, 24, 9, 0),
+            ),
+            # Next week's first day is exclusive from this pay week.
+            _weekly_test_session(
+                user_id=worker_id,
+                on=(2026, 11, 25, 0, 0), off=(2026, 11, 25, 1, 0),
+            ),
+            # Historical staff remain visible even when marked inactive.
+            _weekly_test_session(
+                user_id=former_id,
+                on=(2026, 11, 20, 8, 0), off=(2026, 11, 20, 9, 0),
+            ),
+        ]
+        db.add_all(sessions)
+        db.commit()
+        row_ids = [row.id for row in sessions]
+
+    client = TestClient(app)
+    manager_headers = _weekly_test_headers(client, manager_username)
+    worker_headers = _weekly_test_headers(client, worker_username)
+    endpoint = "/api/v1/admin/attendance/weekly-report"
+
+    # Any day in the requested pay week resolves to Wednesday 18 Nov.
+    response = client.get(endpoint, headers=manager_headers, params={
+        "week_start": "2026-11-23",  # Monday
+    })
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["start_date"] == "2026-11-18"
+    assert body["end_date"] == "2026-11-24"
+    assert body["timezone"] == "Australia/Sydney"
+    assert body["workdays"] == [
+        "2026-11-18", "2026-11-19", "2026-11-20", "2026-11-23", "2026-11-24",
+    ]
+    assert body["weekend_dates"] == ["2026-11-21", "2026-11-22"]
+    assert datetime.fromisoformat(body["generated_at"].replace("Z", "+00:00")).tzinfo
+
+    by_id = {item["user_id"]: item for item in body["employees"]}
+    assert worker_id in by_id
+    assert former_id in by_id
+    employee = by_id[worker_id]
+    wed = employee["days"]["2026-11-18"]
+    thu = employee["days"]["2026-11-19"]
+    sat = employee["days"]["2026-11-21"]
+    tue = employee["days"]["2026-11-24"]
+
+    assert len(wed["sessions"]) == 3
+    assert wed["completed_seconds"] == (30 + 120 + 90) * 60
+    assert wed["sessions"][0]["id"] == row_ids[1]
+    assert wed["sessions"][0]["check_in_distance"] == 13.2
+    assert wed["sessions"][0]["check_out_distance"] == 15.7
+    assert wed["sessions"][1]["check_in_distance"] == 75.5
+    assert wed["sessions"][1]["check_out_distance"] == 65.25
+    assert len(thu["sessions"]) == 1
+    assert thu["sessions"][0]["status"] == "missing_clock_out"
+    assert thu["sessions"][0]["check_out_at"] is None
+    assert thu["sessions"][0]["check_out_distance"] is None
+    assert thu["sessions"][0]["duration_seconds"] == 0
+    assert thu["completed_seconds"] == 0
+    assert thu["incomplete_count"] == 1
+    assert sat["completed_seconds"] == 3 * 3600
+    assert tue["completed_seconds"] == 3600
+    assert employee["workday_seconds"] == (4 + 8 + 1) * 3600
+    assert employee["weekend_seconds"] == 3 * 3600
+    assert employee["period_seconds"] == 16 * 3600
+    assert employee["incomplete_count"] == 1
+    assert row_ids[0] not in {
+        session["id"] for day in employee["days"].values() for session in day["sessions"]
+    }
+    assert row_ids[8] not in {
+        session["id"] for day in employee["days"].values() for session in day["sessions"]
+    }
+    assert by_id[former_id]["period_seconds"] == 3600
+    assert body["completed_seconds"] >= 17 * 3600
+    assert body["incomplete_count"] >= 1
+
+    # The employee must not see organization-wide payroll/attendance data.
+    denied = client.get(endpoint, headers=worker_headers, params={
+        "week_start": "2026-11-18",
+    })
+    assert denied.status_code == 403
+
+    # Existing admin list keeps its pagination/response format, now filtered
+    # by the requested Sydney business dates before pagination.
+    listing = client.get("/api/v1/admin/attendance", headers=manager_headers, params={
+        "start_date": "2026-11-18", "end_date": "2026-11-24", "limit": 100,
+    })
+    assert listing.status_code == 200, listing.text
+    assert {"items", "has_more", "next_cursor", "limit"} <= set(listing.json())
+    listed = {item["id"] for item in listing.json()["items"]}
+    assert set(row_ids[1:8]).issubset(listed)
+    assert row_ids[0] not in listed
+    assert row_ids[8] not in listed
+
+    missing_only = client.get(
+        "/api/v1/admin/attendance",
+        headers=manager_headers,
+        params={"start_date": "2026-11-18", "end_date": "2026-11-24",
+                "status": "missing_clock_out", "limit": 100},
+    )
+    assert missing_only.status_code == 200, missing_only.text
+    assert row_ids[4] in {item["id"] for item in missing_only.json()["items"]}
+    assert all(item["status"] == "missing_clock_out" for item in missing_only.json()["items"])
+
+    # Invalid ranges are errors, not silently returned unfiltered.
+    for params in (
+        {"start_date": "2026-11-24", "end_date": "2026-11-18"},
+        {"start_date": "2026-01-01", "end_date": "2027-02-01"},
+    ):
+        invalid = client.get("/api/v1/admin/attendance", headers=manager_headers, params=params)
+        assert invalid.status_code == 422, invalid.text
+
+
+def test_admin_weekly_remarks_crud_audit_permissions_and_isolation() -> None:
+    """A remark belongs to one employee/week and is permission protected."""
+    from app.models.attendance import AttendanceWeeklyRemark
+    from app.models.audit_event import AuditEvent
+
+    Base.metadata.create_all(engine)
+    suffix = datetime.now(UTC).strftime("%Y%m%d%H%M%S%f")
+    week = "2026-11-18"
+    next_week = "2026-11-25"
+    with SessionLocal() as db:
+        manager = _weekly_test_user(
+            db, suffix=f"manager-remarks-{suffix}", name="Remarks Manager", role="admin",
+        )
+        operator = _weekly_test_user(
+            db, suffix=f"operator-remarks-{suffix}", name="Remarks Viewer", role="operator",
+        )
+        worker = _weekly_test_user(
+            db, suffix=f"worker-remarks-{suffix}", name="Remarks Employee", role="employee",
+        )
+        manager_name, operator_name, worker_name = (
+            manager.username, operator.username, worker.username,
+        )
+        manager_id, worker_id = manager.id, worker.id
+
+        # The test-only operator is read-only. Preserve previous grants so
+        # other integration tests receive their original role permissions.
+        permission_ids: list[int] = []
+        for code in ("attendance.view", "attendance.manage"):
+            permission = db.scalar(select(Permission).where(Permission.code == code))
+            if permission is None:
+                permission = Permission(
+                    code=code,
+                    name=code.replace(".", " ").title(),
+                    description="Weekly attendance test permission",
+                )
+                db.add(permission)
+                db.flush()
+            permission_ids.append(permission.id)
+
+        previous_grants = [
+            row.permission_id for row in db.scalars(
+                select(RolePermission).where(
+                    RolePermission.role == "operator",
+                    RolePermission.permission_id.in_(permission_ids),
+                )
+            )
+        ]
+        for row in db.scalars(select(RolePermission).where(
+            RolePermission.role == "operator",
+            RolePermission.permission_id.in_(permission_ids),
+        )):
+            db.delete(row)
+        db.flush()
+        db.add(RolePermission(role="operator", permission_id=permission_ids[0]))
+        db.commit()
+
+    try:
+        client = TestClient(app)
+        manager_headers = _weekly_test_headers(client, manager_name)
+        operator_headers = _weekly_test_headers(client, operator_name)
+        worker_headers = _weekly_test_headers(client, worker_name)
+        base = "/api/v1/admin/attendance/weekly-remarks"
+        payload = {
+            "user_id": worker_id,
+            "week_start_date": week,
+            "remarks": "  1 SL, 2h AL on 20/11  ",
+        }
+
+        assert client.get(base, headers=worker_headers, params={
+            "week_start_date": week,
+        }).status_code == 403
+        assert client.put(base, headers=worker_headers, json=payload).status_code == 403
+        assert client.get(base, headers=operator_headers, params={
+            "week_start_date": week,
+        }).status_code == 200
+        assert client.put(base, headers=operator_headers, json=payload).status_code == 403
+
+        saved = client.put(base, headers=manager_headers, json=payload)
+        assert saved.status_code == 200, saved.text
+        created = saved.json()
+        assert created["user_id"] == worker_id
+        assert created["week_start_date"] == week
+        assert created["remarks"] == "1 SL, 2h AL on 20/11"
+        assert created["created_by"] == manager_id
+        assert created["updated_by"] == manager_id
+        assert datetime.fromisoformat(created["created_at"].replace("Z", "+00:00")).tzinfo
+        assert datetime.fromisoformat(created["updated_at"].replace("Z", "+00:00")).tzinfo
+
+        read = client.get(base, headers=manager_headers, params={"week_start_date": week})
+        assert read.status_code == 200, read.text
+        assert read.json()["week_start_date"] == week
+        assert any(item["id"] == created["id"] for item in read.json()["items"])
+
+        with SessionLocal() as db:
+            initial_audit = db.scalar(select(func.count(AuditEvent.id)).where(
+                AuditEvent.actor_user_id == manager_id,
+                AuditEvent.target_type == "attendance_weekly_remark",
+            )) or 0
+            assert initial_audit == 1
+
+        # The same value must not create a duplicate row or audit event.
+        repeat = client.put(base, headers=manager_headers, json={
+            **payload, "remarks": "1 SL, 2h AL on 20/11",
+        })
+        assert repeat.status_code == 200, repeat.text
+        assert repeat.json()["id"] == created["id"]
+        assert repeat.json()["updated_at"] == created["updated_at"]
+
+        updated = client.put(base, headers=manager_headers, json={
+            **payload, "remarks": "Additional Saturday shift and rate review",
+        })
+        assert updated.status_code == 200, updated.text
+        assert updated.json()["id"] == created["id"]
+        assert updated.json()["remarks"] == "Additional Saturday shift and rate review"
+
+        # A separate pay week must have an independent note.
+        other_week = client.put(base, headers=manager_headers, json={
+            **payload, "week_start_date": next_week, "remarks": "2 AL",
+        })
+        assert other_week.status_code == 200, other_week.text
+        assert other_week.json()["id"] != created["id"]
+        other_week_read = client.get(base, headers=manager_headers, params={
+            "week_start_date": next_week,
+        })
+        assert other_week_read.status_code == 200
+        assert any(
+            item["id"] == other_week.json()["id"]
+            for item in other_week_read.json()["items"]
+        )
+
+        # Remarks also show up in the printable report, without changing hours.
+        report = client.get("/api/v1/admin/attendance/weekly-report", headers=manager_headers,
+                            params={"week_start": week})
+        assert report.status_code == 200, report.text
+        person = next(item for item in report.json()["employees"] if item["user_id"] == worker_id)
+        assert person["remarks"] == "Additional Saturday shift and rate review"
+        assert person["period_seconds"] == 0  # no attendance was entered for this worker
+
+        # Invalid dates, empty input, unknown user, oversized notes.
+        invalid_payloads = [
+            ({**payload, "week_start_date": "2026-11-19"}, 422),
+            ({**payload, "remarks": "   "}, 422),
+            ({**payload, "remarks": "x" * 5001}, 422),
+            ({**payload, "user_id": 0}, 422),
+            ({**payload, "user_id": 2147483647}, 404),
+        ]
+        for invalid_payload, expected_status in invalid_payloads:
+            result = client.put(base, headers=manager_headers, json=invalid_payload)
+            assert result.status_code == expected_status, (invalid_payload.keys(), result.text)
+        assert client.get(base, headers=manager_headers, params={
+            "week_start_date": "2026-11-19",
+        }).status_code == 422
+
+        denied_delete = client.delete(f"{base}/{worker_id}", headers=operator_headers,
+                                      params={"week_start_date": week})
+        assert denied_delete.status_code == 403
+        invalid_delete = client.delete(f"{base}/{worker_id}", headers=manager_headers,
+                                       params={"week_start_date": "2026-11-19"})
+        assert invalid_delete.status_code == 422
+
+        erased = client.delete(f"{base}/{worker_id}", headers=manager_headers,
+                               params={"week_start_date": week})
+        assert erased.status_code == 204, erased.text
+        repeated_delete = client.delete(f"{base}/{worker_id}", headers=manager_headers,
+                                        params={"week_start_date": week})
+        assert repeated_delete.status_code == 204, repeated_delete.text
+
+        after = client.get(base, headers=manager_headers, params={"week_start_date": week})
+        assert after.status_code == 200
+        assert not any(item["user_id"] == worker_id for item in after.json()["items"])
+        other_after = client.get(base, headers=manager_headers, params={
+            "week_start_date": next_week,
+        })
+        assert any(item["id"] == other_week.json()["id"] for item in other_after.json()["items"])
+
+        with SessionLocal() as db:
+            saved_rows = db.scalars(select(AttendanceWeeklyRemark).where(
+                AttendanceWeeklyRemark.user_id == worker_id,
+            )).all()
+            assert len(saved_rows) == 1  # only the next week's remark survives
+            audit_rows = db.scalars(select(AuditEvent).where(
+                AuditEvent.actor_user_id == manager_id,
+                AuditEvent.target_type == "attendance_weekly_remark",
+            )).all()
+            assert len(audit_rows) == 4  # create, edit, next week create, delete
+            assert {a.event_type for a in audit_rows} == {
+                "attendance.weekly_remark.created",
+                "attendance.weekly_remark.updated",
+                "attendance.weekly_remark.deleted",
+            }
+            # Free-text payroll notes must NOT be copied into the audit log.
+            assert all("Additional Saturday shift" not in str(a.metadata_json) for a in audit_rows)
+    finally:
+        # Restore operator grants even when an assertion fails.
+        with SessionLocal() as db:
+            for row in db.scalars(select(RolePermission).where(
+                RolePermission.role == "operator",
+                RolePermission.permission_id.in_(permission_ids),
+            )):
+                db.delete(row)
+            db.flush()
+            for permission_id in previous_grants:
+                db.add(RolePermission(role="operator", permission_id=permission_id))
+            db.commit()
+
+
+def test_admin_pay_week_handles_sydney_daylight_saving_boundaries() -> None:
+    """Sydney DST hour changes must not shift attendance into other weeks."""
+    Base.metadata.create_all(engine)
+    suffix = datetime.now(UTC).strftime("%Y%m%d%H%M%S%f")
+    with SessionLocal() as db:
+        manager = _weekly_test_user(
+            db, suffix=f"dst-manager-{suffix}", name="DST Test Manager", role="admin",
+        )
+        worker = _weekly_test_user(
+            db, suffix=f"dst-worker-{suffix}", name="DST Test Worker", role="employee",
+        )
+        manager_username, worker_id = manager.username, worker.id
+        before = _weekly_test_session(
+            user_id=worker_id,
+            on=(2026, 9, 29, 23, 30), off=(2026, 9, 29, 23, 50),
+        )
+        # Sydney jumps 02:00 -> 03:00 on Sunday 4 October 2026;
+        # 01:50 AEST to 03:10 AEDT equals 20 minutes, not 80.
+        transition = _weekly_test_session(
+            user_id=worker_id,
+            on=(2026, 10, 4, 1, 50), off=(2026, 10, 4, 3, 10),
+        )
+        after = _weekly_test_session(
+            user_id=worker_id,
+            on=(2026, 10, 7, 0, 0), off=(2026, 10, 7, 0, 20),
+        )
+        db.add_all([before, transition, after])
+        db.commit()
+        before_id, transition_id, after_id = before.id, transition.id, after.id
+
+    client = TestClient(app)
+    headers = _weekly_test_headers(client, manager_username)
+    response = client.get(
+        "/api/v1/admin/attendance/weekly-report",
+        headers=headers,
+        params={"week_start": "2026-10-04"},
+    )
+    assert response.status_code == 200, response.text
+    report = response.json()
+    assert report["start_date"] == "2026-09-30"
+    assert report["end_date"] == "2026-10-06"
+    person = next(item for item in report["employees"] if item["user_id"] == worker_id)
+    sunday = person["days"]["2026-10-04"]
+    assert len(sunday["sessions"]) == 1
+    assert sunday["sessions"][0]["id"] == transition_id
+    assert sunday["sessions"][0]["duration_seconds"] == 1200
+    assert sunday["completed_seconds"] == 1200
+    assert person["workday_seconds"] == 0
+    assert person["weekend_seconds"] == 1200
+    ids_in_period = {
+        item["id"] for day in person["days"].values() for item in day["sessions"]
+    }
+    assert before_id not in ids_in_period
+    assert after_id not in ids_in_period
