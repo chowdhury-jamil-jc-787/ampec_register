@@ -3,7 +3,7 @@
 from datetime import date, datetime
 from decimal import Decimal
 
-from pydantic import Field
+from pydantic import AwareDatetime, Field
 
 from app.schemas.common import APIModel
 
@@ -28,6 +28,10 @@ class LocationPayload(APIModel):
 
     The backend performs the final geofence validation.
     """
+
+    captured_at: AwareDatetime | None = Field(
+        default=None, description="Time of the device location fix, with UTC offset.",
+    )
 
     latitude: float = Field(
         ge=-90,

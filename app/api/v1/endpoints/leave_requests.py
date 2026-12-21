@@ -1336,11 +1336,8 @@ def list_admin_leave_requests_endpoint(
 
 
 
-    Initial role mapping:
-
-    - Admin
-
-    - Operator
+    Admins see all requests. Authorized employees see assigned operators.
+    Operators with leave.view can only read their own requests.
 
 
 
@@ -1496,11 +1493,8 @@ def get_admin_leave_request_endpoint(
 
 
 
-    Initial role mapping:
-
-    - Admin
-
-    - Operator
+    Admins see all requests. Authorized employees see assigned operators.
+    Operators with leave.view can only read their own requests.
 
 
 
@@ -1608,9 +1602,7 @@ def approve_leave_request_endpoint(
 
 
 
-    Initial role mapping:
-
-        Admin
+    Admin or an authorized employee for an assigned operator.
 
 
 
@@ -1736,9 +1728,7 @@ def reject_leave_request_endpoint(
 
 
 
-    Initial role mapping:
-
-        Admin
+    Admin or an authorized employee for an assigned operator.
 
 
 
@@ -1866,11 +1856,8 @@ def get_admin_leave_attachment_endpoint(
 
 
 
-    Initial role mapping:
-
-    - Admin
-
-    - Operator
+    Admins see all requests. Authorized employees see assigned operators.
+    Operators with leave.view can only read their own requests.
 
 
 

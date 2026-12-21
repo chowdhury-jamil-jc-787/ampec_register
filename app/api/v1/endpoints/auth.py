@@ -3,12 +3,10 @@
 from fastapi import APIRouter, Request
 from sqlalchemy.orm import Session
 
-from app.api.deps import CurrentUser, DBSession
+from app.api.deps import CurrentUser, DBSession, effective_permission_codes
 from app.core.config import settings
 from app.core.rate_limit import enforce_login_rate_limit
-from app.domain.enums import PermissionCode, UserRole
 from app.models.user import User
-from app.repositories.permissions import PermissionRepository
 from app.schemas.auth import (
     LoginRequest,
     LogoutRequest,
@@ -24,56 +22,13 @@ from app.services.audit import audit_context_from_request
 router = APIRouter()
 
 
-def _permission_codes_for_user(
-    db: Session,
-    user: User,
-) -> list[str]:
-    """
-    Return the backend permission codes available to a user.
-
-    User.role is the backend authorization identity.
-
-    User.access_page is intentionally not used for authorization.
-
-    Administrators have the same hard backend-role bypass used by
-    require_permission(), so the frontend receives all known permission
-    codes for an administrator even if a role_permissions row is missing.
-    """
-
-    if user.role == UserRole.ADMIN.value:
-        return [
-            permission.value
-            for permission in PermissionCode
-        ]
-
-    return PermissionRepository(
-        db
-    ).list_codes_for_role(
-        role=user.role
-    )
-
-
 def _user_response(
     db: Session,
     user: User,
 ) -> UserPublic:
-    """
-    Build the public authenticated-user response including permissions.
-    """
-
-    permissions = _permission_codes_for_user(
-        db,
-        user,
-    )
-
-    user_public = UserPublic.model_validate(
-        user
-    )
-
-    return user_public.model_copy(
-        update={
-            "permissions": permissions,
-        }
+    """Use the same role restrictions and database grants as protected routes."""
+    return UserPublic.model_validate(user).model_copy(
+        update={"permissions": effective_permission_codes(db, user)}
     )
 
 

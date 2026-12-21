@@ -19,7 +19,7 @@ DT = mysql.DATETIME(fsp=6)
 def upgrade() -> None:
     op.create_table(
         "users",
-        sa.Column("id", sa.BigInteger(), autoincrement=True, nullable=False),
+        sa.Column("id", sa.BigInteger().with_variant(sa.Integer(), "sqlite"), autoincrement=True, nullable=False),
         sa.Column("employee_no", sa.String(length=50), nullable=False),
         sa.Column("username", sa.String(length=100), nullable=False),
         sa.Column("email", sa.String(length=254), nullable=True),
@@ -41,8 +41,8 @@ def upgrade() -> None:
 
     op.create_table(
         "attendance",
-        sa.Column("id", sa.BigInteger(), autoincrement=True, nullable=False),
-        sa.Column("user_id", sa.BigInteger(), nullable=False),
+        sa.Column("id", sa.BigInteger().with_variant(sa.Integer(), "sqlite"), autoincrement=True, nullable=False),
+        sa.Column("user_id", sa.BigInteger().with_variant(sa.Integer(), "sqlite"), nullable=False),
         sa.Column("status", sa.String(length=20), nullable=False),
         sa.Column("check_in_at", DT, nullable=False),
         sa.Column("check_out_at", DT, nullable=True),
@@ -67,8 +67,8 @@ def upgrade() -> None:
 
     op.create_table(
         "active_attendance",
-        sa.Column("user_id", sa.BigInteger(), nullable=False),
-        sa.Column("attendance_id", sa.BigInteger(), nullable=False),
+        sa.Column("user_id", sa.BigInteger().with_variant(sa.Integer(), "sqlite"), nullable=False),
+        sa.Column("attendance_id", sa.BigInteger().with_variant(sa.Integer(), "sqlite"), nullable=False),
         sa.Column("created_at", DT, nullable=False),
         sa.ForeignKeyConstraint(["attendance_id"], ["attendance.id"], name="fk_active_attendance_attendance_id_attendance", ondelete="CASCADE"),
         sa.ForeignKeyConstraint(["user_id"], ["users.id"], name="fk_active_attendance_user_id_users", ondelete="CASCADE"),
@@ -80,7 +80,7 @@ def upgrade() -> None:
 
     op.create_table(
         "guest_visits",
-        sa.Column("id", sa.BigInteger(), autoincrement=True, nullable=False),
+        sa.Column("id", sa.BigInteger().with_variant(sa.Integer(), "sqlite"), autoincrement=True, nullable=False),
         sa.Column("full_name", sa.String(length=200), nullable=False),
         sa.Column("company_name", sa.String(length=200), nullable=False),
         sa.Column("reason", sa.String(length=500), nullable=False),
@@ -109,8 +109,8 @@ def upgrade() -> None:
 
     op.create_table(
         "refresh_tokens",
-        sa.Column("id", sa.BigInteger(), autoincrement=True, nullable=False),
-        sa.Column("user_id", sa.BigInteger(), nullable=False),
+        sa.Column("id", sa.BigInteger().with_variant(sa.Integer(), "sqlite"), autoincrement=True, nullable=False),
+        sa.Column("user_id", sa.BigInteger().with_variant(sa.Integer(), "sqlite"), nullable=False),
         sa.Column("jti", sa.String(length=64), nullable=False),
         sa.Column("family_id", sa.String(length=64), nullable=False),
         sa.Column("token_hash", sa.String(length=64), nullable=False),
@@ -129,9 +129,9 @@ def upgrade() -> None:
 
     op.create_table(
         "audit_events",
-        sa.Column("id", sa.BigInteger(), autoincrement=True, nullable=False),
+        sa.Column("id", sa.BigInteger().with_variant(sa.Integer(), "sqlite"), autoincrement=True, nullable=False),
         sa.Column("event_type", sa.String(length=80), nullable=False),
-        sa.Column("actor_user_id", sa.BigInteger(), nullable=True),
+        sa.Column("actor_user_id", sa.BigInteger().with_variant(sa.Integer(), "sqlite"), nullable=True),
         sa.Column("actor_type", sa.String(length=20), nullable=False),
         sa.Column("target_type", sa.String(length=50), nullable=True),
         sa.Column("target_id", sa.String(length=100), nullable=True),

@@ -11,10 +11,15 @@ from app.api.v1.endpoints import (
     leave_requests,
     permissions,
     shifts,
+    teams,
+    notifications,
 )
 
 
 router = APIRouter()
+
+router.include_router(teams.router, prefix="/admin/teams", tags=["Team Management"])
+router.include_router(notifications.router, prefix="/notifications", tags=["Schedule Notifications"])
 
 
 # ============================================================
@@ -36,6 +41,16 @@ router.include_router(
     attendance.router,
     prefix="/attendance",
     tags=["Attendance"],
+)
+
+
+# ============================================================
+# Operator's personal weekly roster
+# ============================================================
+
+router.include_router(
+    shifts.operator_router,
+    tags=["Operator Roster"],
 )
 
 

@@ -1,7 +1,7 @@
 """Reusable FastAPI dependencies for authentication, roles and pagination."""
 
 from dataclasses import dataclass
-from typing import Annotated, Callable
+from typing import Annotated, Callable, NoReturn
 
 from fastapi import Depends, Query
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -104,138 +104,111 @@ CurrentUser = Annotated[
 
 
 # ============================================================
-# Existing Role Authorization
+# Role authorization
 # ============================================================
 
 
-def require_roles(
-    *roles: UserRole,
-) -> Callable[..., User]:
-    """
-    Existing role-based authorization dependency.
+def _deny_permission() -> NoReturn:
+    raise AppError(
+        403,
+        "insufficient_permissions",
+        "You do not have permission to perform this action",
+    )
 
-    This is intentionally kept unchanged while existing endpoints
-    are gradually migrated to permission-based authorization.
-    """
 
-    allowed = {
-        role.value
-        for role in roles
-    }
+def require_roles(*roles: UserRole) -> Callable[..., User]:
+    """Require a current database role, including for administrators."""
+    allowed = frozenset(role.value for role in roles)
 
-    def dependency(
-        user: CurrentUser,
-    ) -> User:
+    def dependency(user: CurrentUser) -> User:
         if user.role not in allowed:
-            raise AppError(
-                403,
-                "insufficient_permissions",
-                (
-                    "You do not have permission "
-                    "to perform this action"
-                ),
-            )
-
+            _deny_permission()
         return user
 
     return dependency
 
 
+# Personal attendance and roster endpoints use the authenticated operator.
+# Shift timing and workplace checks belong in the attendance service.
+OperatorUser = Annotated[User, Depends(require_roles(UserRole.OPERATOR))]
+
+
 # ============================================================
-# Permission Authorization
+# Permission authorization
 # ============================================================
 
 
-def require_permission(
-    permission: PermissionCode | str,
-) -> Callable[..., User]:
-    """
-    Require one backend permission for an authenticated user.
+# These permissions cover administrative views of multiple people.
+# Employee queries must also filter records to their assigned team.
+_MONITORING_PERMISSIONS = frozenset(
+    {
+        PermissionCode.DASHBOARD_VIEW.value,
+        PermissionCode.TEAMS_VIEW.value,
+        PermissionCode.ATTENDANCE_VIEW.value,
+        PermissionCode.SHIFTS_VIEW.value,
+        PermissionCode.SHIFT_ASSIGNMENTS_VIEW.value,
+        PermissionCode.SHIFT_OVERRIDES_VIEW.value,
+        PermissionCode.SHIFT_ROSTER_VIEW.value,
+    }
+)
 
-    Example:
+# ATTENDANCE_MANAGE is used for weekly remarks, not for personal punches.
+_EMPLOYEE_WRITE_PERMISSIONS = frozenset(
+    {
+        PermissionCode.ATTENDANCE_MANAGE.value,
+        PermissionCode.SHIFTS_MANAGE.value,
+        PermissionCode.SHIFT_ASSIGNMENTS_MANAGE.value,
+        PermissionCode.SHIFT_OVERRIDES_MANAGE.value,
+    }
+)
 
-        Depends(
-            require_permission(
-                PermissionCode.GUESTS_VIEW
-            )
-        )
 
-    Authorization source:
+def role_allows_permission(role: str, permission_code: str) -> bool:
+    """Apply mandatory role limits before any database grant or admin bypass."""
+    if permission_code in (PermissionCode.LEAVE_APPROVE.value, PermissionCode.LEAVE_REJECT.value):
+        return role in (UserRole.ADMIN.value, UserRole.EMPLOYEE.value)
+    if permission_code == PermissionCode.TEAMS_MANAGE.value:
+        # Supervisors must not be able to expand their own scheduling scope.
+        return role == UserRole.ADMIN.value
+    if permission_code == PermissionCode.ATTENDANCE_CLOCK_OUT.value:
+        # This is the legacy action for clocking out another person.
+        # Operators clock themselves out via the personal attendance route.
+        return False
+    if permission_code in _EMPLOYEE_WRITE_PERMISSIONS:
+        return role == UserRole.EMPLOYEE.value
+    if permission_code in _MONITORING_PERMISSIONS:
+        return role in (UserRole.ADMIN.value, UserRole.EMPLOYEE.value)
 
-        User.role
-            ->
-        role_permissions
-            ->
-        permissions
+    # Preserve existing grants for unrelated features.
+    return role in (UserRole.ADMIN.value, UserRole.EMPLOYEE.value, UserRole.OPERATOR.value)
 
-    User.access_page is intentionally NOT used for authorization.
 
-    Administrator behavior:
-
-        The admin backend role always has full access.
-
-    This protects the system from accidentally locking every
-    administrator out if role-permission configuration is modified
-    incorrectly.
-
-    Operator and employee permissions are resolved from the
-    role_permissions table.
-    """
-
-    if isinstance(
-        permission,
-        PermissionCode,
-    ):
-        permission_code = (
-            permission.value
-        )
+def effective_permission_codes(db: Session, user: User) -> list[str]:
+    """Return the same filtered permissions for login, refresh and profile."""
+    if user.role == UserRole.ADMIN.value:
+        codes = [permission.value for permission in PermissionCode]
     else:
-        permission_code = (
-            str(permission)
-            .strip()
-        )
+        codes = PermissionRepository(db).list_codes_for_role(role=user.role)
 
+    return [code for code in codes if role_allows_permission(user.role, code)]
+
+
+def require_permission(permission: PermissionCode | str) -> Callable[..., User]:
+    """Require an eligible role and, for non-admins, an explicit database grant."""
+    permission_code = str(permission).strip()
     if not permission_code:
-        raise ValueError(
-            "Permission code cannot be empty"
-        )
+        raise ValueError("Permission code cannot be empty")
 
-    def dependency(
-        db: DBSession,
-        user: CurrentUser,
-    ) -> User:
-        # ----------------------------------------------------
-        # Administrator is the permanent full-access role.
-        # ----------------------------------------------------
+    def dependency(db: DBSession, user: CurrentUser) -> User:
+        if not role_allows_permission(user.role, permission_code):
+            _deny_permission()
 
-        if (
-            user.role
-            == UserRole.ADMIN.value
-        ):
-            return user
-
-        # ----------------------------------------------------
-        # Operator / Employee permissions are database-driven.
-        # ----------------------------------------------------
-
-        has_permission = (
-            PermissionRepository(
-                db
-            ).role_has_permission(
+        if user.role != UserRole.ADMIN.value:
+            if not PermissionRepository(db).role_has_permission(
                 role=user.role,
                 permission_code=permission_code,
-            )
-        )
-
-        if not has_permission:
-            raise AppError(
-                403,
-                "insufficient_permissions",
-                (
-                    "You do not have permission "
-                    "to perform this action"
-                ),
-            )
+            ):
+                _deny_permission()
 
         return user
 

@@ -30,11 +30,21 @@ class PermissionCode(StrEnum):
     USERS_DELETE = "users.delete"
 
     # ============================================================
+    # Team membership
+    # ============================================================
+
+    # Employees with view access are limited to their assigned operators.
+    # Managing membership is separate from assigning a work shift.
+    TEAMS_VIEW = "teams.view"
+    TEAMS_MANAGE = "teams.manage"
+
+    # ============================================================
     # Attendance
     # ============================================================
 
     ATTENDANCE_VIEW = "attendance.view"
     ATTENDANCE_MANAGE = "attendance.manage"
+    # Legacy permission for a manual clock-out on another user's behalf.
     ATTENDANCE_CLOCK_OUT = "attendance.clock_out"
 
     # ============================================================
@@ -105,17 +115,20 @@ class AuditEventType(StrEnum):
     USER_CREATED = "user.created"
     USER_UPDATED = "user.updated"
 
+    # Changes to the supervisor/operator relationship.
+    TEAM_OPERATOR_ASSIGNED = "team.operator_assigned"
+    TEAM_OPERATOR_REASSIGNED = "team.operator_reassigned"
+    TEAM_OPERATOR_REMOVED = "team.operator_removed"
+
     ATTENDANCE_CHECK_IN = "attendance.check_in"
     ATTENDANCE_CHECK_OUT = "attendance.check_out"
 
     # Previous-day Clock In session was left open and automatically
-    # marked for administrator review when the employee Clocked In
+    # marked for administrator review when the operator Clocked In
     # on a new business day.
     ATTENDANCE_MISSING_CLOCK_OUT = "attendance.missing_clock_out"
 
-    # Administrator manually supplied a Clock Out time for either:
-    # - a missing Clock Out attendance record, or
-    # - an employee who is currently Clocked In.
+    # Retain the event name for historical administrator corrections.
     ATTENDANCE_ADMIN_CLOCK_OUT = "attendance.admin_clock_out"
 
     GUEST_REGISTERED = "guest.registered"

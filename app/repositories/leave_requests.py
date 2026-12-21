@@ -7,6 +7,9 @@ from datetime import date
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.domain.enums import UserRole
+from app.models.user import User
+from app.repositories.users import UserRepository
 from app.domain.leave_enums import LeaveRequestStatus
 from app.models.leave_attachment import LeaveAttachment
 from app.models.leave_request import LeaveRequest
@@ -46,39 +49,25 @@ class LeaveRequestRepository:
     # Leave Request Lookup
     # ============================================================
 
+    def _visible_requests(self, actor: User):
+        """Scope every administrative read and decision before filtering or paging."""
+        stmt = select(LeaveRequest)
+        if actor.role == UserRole.ADMIN.value:
+            return stmt.where(UserRepository._active_actor_exists(actor, UserRole.ADMIN))
+        if actor.role == UserRole.OPERATOR.value:
+            return stmt.where(
+                LeaveRequest.user_id == actor.id,
+                UserRepository._active_actor_exists(actor, UserRole.OPERATOR),
+            )
+        return stmt.where(LeaveRequest.user_id.in_(
+            UserRepository(self.db).active_operator_ids_query(actor=actor)
+        ))
+
     def get_by_id(
-        self,
-        leave_request_id: int,
-        *,
-        for_update: bool = False,
+        self, leave_request_id: int, *, actor: User, for_update: bool = False,
     ) -> LeaveRequest | None:
-        """
-        Return a Leave Request by primary key.
-
-        for_update=True locks the row for workflows such as:
-
-        - approval
-        - rejection
-        - cancellation
-        - certificate upload state change
-        """
-
-        stmt = (
-            select(
-                LeaveRequest
-            )
-            .where(
-                LeaveRequest.id
-                == leave_request_id
-            )
-        )
-
-        if for_update:
-            stmt = stmt.with_for_update()
-
-        return self.db.scalar(
-            stmt
-        )
+        stmt = self._visible_requests(actor).where(LeaveRequest.id == leave_request_id)
+        return self.db.scalar(stmt.with_for_update() if for_update else stmt)
 
     def get_for_user(
         self,
@@ -182,6 +171,7 @@ class LeaveRequestRepository:
     def list_for_admin(
         self,
         *,
+        actor: User,
         cursor_id: int | None,
         limit: int,
         status: str | None = None,
@@ -201,9 +191,7 @@ class LeaveRequestRepository:
         Results are newest first.
         """
 
-        stmt = select(
-            LeaveRequest
-        )
+        stmt = self._visible_requests(actor)
 
         if cursor_id is not None:
             stmt = stmt.where(

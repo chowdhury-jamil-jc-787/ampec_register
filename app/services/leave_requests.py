@@ -247,6 +247,9 @@ def _ensure_leave_permission(
 
 
 
+    if user.role == UserRole.OPERATOR.value and permission != PermissionCode.LEAVE_VIEW:
+        raise AppError(403, "insufficient_permissions", "Operators cannot decide leave requests")
+
     has_permission = (
 
         PermissionRepository(
@@ -2346,6 +2349,7 @@ def list_admin_leave_requests(
 
 
     rows = repository.list_for_admin(
+        actor=actor,
 
         cursor_id=cursor_id,
 
@@ -2463,9 +2467,7 @@ def get_admin_leave_request(
 
     leave_request = (
 
-        repository.get_by_id(
-
-            leave_request_id
+        repository.get_by_id(leave_request_id, actor=actor,
 
         )
 
@@ -2565,9 +2567,7 @@ def approve_leave_request(
 
         leave_request = (
 
-            repository.get_by_id(
-
-                leave_request_id,
+            repository.get_by_id(leave_request_id, actor=actor,
 
                 for_update=True,
 
@@ -2843,9 +2843,7 @@ def reject_leave_request(
 
         leave_request = (
 
-            repository.get_by_id(
-
-                leave_request_id,
+            repository.get_by_id(leave_request_id, actor=actor,
 
                 for_update=True,
 
@@ -3115,9 +3113,7 @@ def get_admin_leave_attachment(
 
     leave_request = (
 
-        repository.get_by_id(
-
-            leave_request_id
+        repository.get_by_id(leave_request_id, actor=actor,
 
         )
 

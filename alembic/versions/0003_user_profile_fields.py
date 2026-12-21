@@ -172,15 +172,12 @@ def upgrade() -> None:
     # populated.
     # --------------------------------------------------------
 
-    op.alter_column(
-        TABLE_NAME,
-        "access_page",
-        existing_type=sa.String(
-            length=20
-        ),
-        nullable=False,
-        server_default="employee",
-    )
+    # SQLite cannot change nullability or defaults using ALTER COLUMN.
+    with op.batch_alter_table(TABLE_NAME) as batch:
+        batch.alter_column(
+            "access_page", existing_type=sa.String(length=20),
+            nullable=False, server_default="employee",
+        )
 
     # --------------------------------------------------------
     # Department dashboard/filter index

@@ -1,16 +1,19 @@
-"""Administrator account management, attendance corrections, and weekly remarks."""
+"""Administrator account management, attendance reporting, and weekly remarks."""
 
 from datetime import date, datetime, timezone
 
+from sqlalchemy import or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.api.deps import role_allows_permission
 from app.core.exceptions import AppError
 from app.core.security import hash_password
-from app.core.time import utc_now
-from app.domain.enums import AttendanceStatus, AuditEventType, PermissionCode, UserRole
+from app.domain.enums import AuditEventType, PermissionCode, UserRole
 from app.models.attendance import Attendance, AttendanceWeeklyRemark
 from app.models.user import User
+from app.models.team_assignment import TeamAssignment
+from app.models.active_attendance import ActiveAttendance
 from app.repositories.attendance import AttendanceRepository
 from app.repositories.permissions import PermissionRepository
 from app.repositories.users import UserRepository
@@ -27,17 +30,6 @@ from app.services.audit import AuditContext, record_event
 def _as_utc_aware(value: datetime) -> datetime:
     """Treat naive database timestamps as UTC."""
     return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
-
-
-def _to_database_utc(value: datetime) -> datetime:
-    """Convert an aware timestamp to the database's UTC-naive format."""
-    if value.tzinfo is None:
-        raise AppError(422, "clock_out_timezone_required", "Clock Out time must include a timezone offset")
-    return value.astimezone(timezone.utc).replace(tzinfo=None)
-
-
-def _datetime_for_audit(value: datetime | None) -> str | None:
-    return _as_utc_aware(value).isoformat() if value is not None else None
 
 
 def create_user(
@@ -98,6 +90,11 @@ def update_user(
         db.rollback()
         raise AppError(404, "user_not_found", "User was not found")
 
+    changing_role = payload.role is not None and payload.role != user.role
+    leaving = changing_role or payload.is_active is False
+    if leaving and db.get(ActiveAttendance, user_id) is not None:
+        raise AppError(409, "active_attendance", "The operator must clock out before this change")
+
     if payload.email is not None:
         user.email = str(payload.email)
     if payload.full_name is not None:
@@ -116,6 +113,14 @@ def update_user(
         user.password_hash = hash_password(payload.password)
 
     try:
+        removed_links = 0
+        if leaving:
+            removed_links = db.execute(
+                update(TeamAssignment).where(
+                    TeamAssignment.is_active.is_(True),
+                    or_(TeamAssignment.supervisor_id == user_id, TeamAssignment.operator_id == user_id),
+                ).values(is_active=False, updated_by_user_id=actor.id)
+            ).rowcount
         record_event(
             db,
             event_type=AuditEventType.USER_UPDATED.value,
@@ -127,6 +132,7 @@ def update_user(
             metadata={
                 "role": user.role,
                 "is_active": user.is_active,
+                "team_links_disabled": removed_links,
                 "department": user.department,
                 "position": user.position,
                 "access_page": user.access_page,
@@ -143,136 +149,12 @@ def admin_clock_out_attendance(
     db: Session, *, attendance_id: int, payload: AdminAttendanceClockOutRequest,
     actor: User, context: AuditContext,
 ) -> Attendance:
-    """Correct missing OUT or clock out an active session; repeat requests are idempotent."""
-    repository = AttendanceRepository(db)
-    try:
-        attendance = repository.get_attendance(attendance_id, for_update=True)
-        if attendance is None:
-            raise AppError(404, "attendance_not_found", "Attendance record was not found")
-
-        employee = UserRepository(db).get_by_id_for_update(attendance.user_id)
-        if employee is None:
-            raise AppError(404, "attendance_user_not_found", "Employee associated with this attendance record was not found")
-
-        active_link = repository.get_active_link_by_attendance_id(attendance.id, for_update=True)
-        is_currently_active = active_link is not None
-        original_status = attendance.status
-        original_check_out_at = attendance.check_out_at
-
-        if attendance.status == AttendanceStatus.CHECKED_OUT.value and attendance.check_out_at is not None:
-            # Do not overwrite completed sessions. Repair a stale active link if present.
-            if active_link is not None:
-                repository.delete_active_link(active_link)
-                record_event(
-                    db,
-                    event_type=AuditEventType.ATTENDANCE_ADMIN_CLOCK_OUT.value,
-                    context=context,
-                    actor_user_id=actor.id,
-                    actor_type="user",
-                    target_type="attendance",
-                    target_id=str(attendance.id),
-                    metadata={
-                        "employee_user_id": attendance.user_id,
-                        "employee_no": employee.employee_no,
-                        "original_status": attendance.status,
-                        "new_status": attendance.status,
-                        "original_check_out_at": _datetime_for_audit(attendance.check_out_at),
-                        "new_check_out_at": _datetime_for_audit(attendance.check_out_at),
-                        "reason": payload.reason,
-                        "was_currently_active": True,
-                        "active_attendance_removed": True,
-                        "already_checked_out": True,
-                        "performed_by_admin_user_id": actor.id,
-                    },
-                )
-            db.commit()
-            db.refresh(attendance)
-            return attendance
-
-        if payload.clock_out_at is not None:
-            clock_out_at = _to_database_utc(payload.clock_out_at)
-        elif is_currently_active:
-            clock_out_at = _as_utc_aware(utc_now()).replace(tzinfo=None)
-        else:
-            raise AppError(
-                422, "clock_out_time_required",
-                "Clock Out time is required for a missing historical attendance session",
-            )
-
-        if attendance.check_in_at is None:
-            raise AppError(409, "attendance_state_invalid", "Attendance record does not have a Clock In time")
-
-        check_in_at = _as_utc_aware(attendance.check_in_at).replace(tzinfo=None)
-        if clock_out_at <= check_in_at:
-            raise AppError(422, "invalid_clock_out_time", "Clock Out time must be after the original Clock In time")
-        if clock_out_at > _as_utc_aware(utc_now()).replace(tzinfo=None):
-            raise AppError(422, "future_clock_out_not_allowed", "Clock Out time cannot be in the future")
-
-        next_session = repository.get_next_session(
-            user_id=attendance.user_id,
-            after_check_in_at=attendance.check_in_at,
-            exclude_attendance_id=attendance.id,
-        )
-        if next_session is not None and next_session.check_in_at is not None:
-            next_check_in_at = _as_utc_aware(next_session.check_in_at).replace(tzinfo=None)
-            if clock_out_at > next_check_in_at:
-                raise AppError(409, "attendance_overlap", "Clock Out time overlaps the employee's next attendance session")
-
-        if repository.has_overlapping_session(
-            user_id=attendance.user_id,
-            start_at=check_in_at,
-            end_at=clock_out_at,
-            exclude_attendance_id=attendance.id,
-        ):
-            raise AppError(409, "attendance_overlap", "The supplied Clock Out time overlaps another attendance session")
-
-        attendance.check_out_at = clock_out_at
-        attendance.status = AttendanceStatus.CHECKED_OUT.value
-        # An administrator does not supply an employee GPS reading.
-        attendance.check_out_latitude = None
-        attendance.check_out_longitude = None
-        attendance.check_out_accuracy = None
-        attendance.check_out_distance = None
-        if active_link is not None:
-            repository.delete_active_link(active_link)
-
-        record_event(
-            db,
-            event_type=AuditEventType.ATTENDANCE_ADMIN_CLOCK_OUT.value,
-            context=context,
-            actor_user_id=actor.id,
-            actor_type="user",
-            target_type="attendance",
-            target_id=str(attendance.id),
-            metadata={
-                "employee_user_id": attendance.user_id,
-                "employee_no": employee.employee_no,
-                "original_status": original_status,
-                "new_status": AttendanceStatus.CHECKED_OUT.value,
-                "original_check_out_at": _datetime_for_audit(original_check_out_at),
-                "new_check_out_at": _datetime_for_audit(clock_out_at),
-                "reason": payload.reason,
-                "was_currently_active": is_currently_active,
-                "active_attendance_removed": active_link is not None,
-                "already_checked_out": False,
-                "performed_by_admin_user_id": actor.id,
-            },
-        )
-        db.commit()
-        db.refresh(attendance)
-        return attendance
-    except AppError:
-        db.rollback()
-        raise
-    except IntegrityError as exc:
-        db.rollback()
-        raise AppError(
-            409, "attendance_update_conflict",
-            "Attendance could not be updated because of a database conflict",
-        ) from exc
-    except Exception:
-        db.rollback()
-        raise
+    """Keep the legacy route callable while blocking all proxy clock-outs."""
+    raise AppError(
+        403,
+        "insufficient_permissions",
+        "Only operators can clock out of their own sessions through personal attendance",
+    )
 
 
 # Weekly remarks use string audit types; audit_events.event_type is String(80).
@@ -294,7 +176,11 @@ def _require_attendance_permission(
     db: Session, *, actor: User, permission: PermissionCode,
 ) -> None:
     """Use the same role-based policy as the endpoint permission dependency."""
-    if actor is None or not actor.is_active:
+    if (
+        actor is None
+        or not actor.is_active
+        or not role_allows_permission(actor.role, permission.value)
+    ):
         raise AppError(403, "insufficient_permissions", "Access denied")
     if actor.role == UserRole.ADMIN.value:
         return
@@ -303,6 +189,20 @@ def _require_attendance_permission(
     )
     if not allowed:
         raise AppError(403, "insufficient_permissions", "You do not have permission to perform this action")
+
+
+def _lock_remark_operator(db: Session, *, actor: User, user_id: int) -> User:
+    """Serialize edits per operator, including first inserts and unchanged notes."""
+    visible_ids = UserRepository(db).active_operator_ids_query(actor=actor)
+    operator = db.scalar(
+        select(User)
+        .where(User.id == user_id, User.id.in_(visible_ids))
+        .with_for_update()
+    )
+    if operator is None:
+        # Missing and out-of-team targets must have the same response.
+        raise AppError(404, "user_not_found", "Operator was not found")
+    return operator
 
 
 def weekly_remark_to_response(remark: AttendanceWeeklyRemark) -> AdminAttendanceWeeklyRemarkResponse:
@@ -324,7 +224,7 @@ def list_weekly_attendance_remarks(
 ) -> list[AdminAttendanceWeeklyRemarkResponse]:
     _require_attendance_permission(db, actor=actor, permission=PermissionCode.ATTENDANCE_VIEW)
     _validate_pay_week_start(week_start_date)
-    entries = AttendanceRepository(db).list_weekly_remarks(week_start_date=week_start_date)
+    entries = AttendanceRepository(db, actor=actor).list_weekly_remarks(week_start_date=week_start_date)
     return [weekly_remark_to_response(entry) for entry in entries]
 
 
@@ -336,7 +236,7 @@ def list_weekly_attendance_sessions(
     _validate_pay_week_start(week_start_date)
     if user_id is not None and user_id < 1:
         raise AppError(422, "invalid_user_id", "user_id must be positive")
-    return AttendanceRepository(db).list_for_pay_week(
+    return AttendanceRepository(db, actor=actor).list_for_pay_week(
         week_start_date=week_start_date, user_id=user_id,
     )
 
@@ -353,11 +253,8 @@ def save_weekly_attendance_remark(
         raise AppError(422, "invalid_weekly_remark", "remarks must contain between 1 and 5000 characters")
 
     try:
-        # Locking the user row serializes concurrent remarks updates per employee.
-        employee = UserRepository(db).get_by_id_for_update(payload.user_id)
-        if employee is None:
-            raise AppError(404, "user_not_found", "Employee was not found")
-        repository = AttendanceRepository(db)
+        operator = _lock_remark_operator(db, actor=actor, user_id=payload.user_id)
+        repository = AttendanceRepository(db, actor=actor)
         previous = repository.get_weekly_remark(
             user_id=payload.user_id,
             week_start_date=payload.week_start_date,
@@ -384,8 +281,8 @@ def save_weekly_attendance_remark(
             target_type="attendance_weekly_remark",
             target_id=str(remark.id),
             metadata={
-                "employee_user_id": employee.id,
-                "employee_no": employee.employee_no,
+                "employee_user_id": operator.id,
+                "employee_no": operator.employee_no,
                 "week_start_date": payload.week_start_date.isoformat(),
                 "action": "created" if was_created else "updated",
                 "remark_length": len(normalized),
@@ -419,10 +316,8 @@ def delete_weekly_attendance_remark(
         raise AppError(422, "invalid_user_id", "user_id must be positive")
 
     try:
-        employee = UserRepository(db).get_by_id_for_update(user_id)
-        if employee is None:
-            raise AppError(404, "user_not_found", "Employee was not found")
-        repository = AttendanceRepository(db)
+        operator = _lock_remark_operator(db, actor=actor, user_id=user_id)
+        repository = AttendanceRepository(db, actor=actor)
         existing = repository.get_weekly_remark(
             user_id=user_id, week_start_date=week_start_date, for_update=True,
         )
@@ -440,8 +335,8 @@ def delete_weekly_attendance_remark(
             target_type="attendance_weekly_remark",
             target_id=str(remark_id),
             metadata={
-                "employee_user_id": employee.id,
-                "employee_no": employee.employee_no,
+                "employee_user_id": operator.id,
+                "employee_no": operator.employee_no,
                 "week_start_date": week_start_date.isoformat(),
                 "action": "deleted",
             },

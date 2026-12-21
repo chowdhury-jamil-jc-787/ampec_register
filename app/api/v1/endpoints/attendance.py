@@ -1,13 +1,11 @@
-"""Employee check-in/check-out and personal attendance history."""
+"""Operator check-in/check-out and personal attendance history."""
 
-from datetime import date, datetime, timezone
+from datetime import date
 from typing import Annotated
-from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Query, Request
 
-from app.api.deps import CurrentUser, DBSession
-from app.core.config import settings
+from app.api.deps import DBSession, OperatorUser
 from app.schemas.attendance import (
     AttendanceActionResponse,
     AttendanceDayDetailResponse,
@@ -25,70 +23,6 @@ router = APIRouter()
 
 
 # ============================================================
-# Internal Helpers
-# ============================================================
-
-
-def _is_previous_business_day(check_in_at: datetime) -> bool:
-    """
-    Return True when the attendance Clock In belongs to an older
-    business day.
-
-    This is important for forgotten Clock Outs.
-
-    Example:
-
-        13 Aug
-        08:00 -> Clock In
-        Employee forgets Clock Out
-
-        14 Aug
-        Employee opens app
-
-    /attendance/status must report the employee as available to
-    Clock In again instead of forcing the Android app to continue
-    showing the Clock Out button.
-
-    The actual database transition to:
-
-        missing_clock_out
-
-    is performed atomically by the attendance service when the
-    employee submits the new Clock In request.
-    """
-
-    business_timezone = ZoneInfo(
-        settings.business_timezone
-    )
-
-    if check_in_at.tzinfo is None:
-        check_in_utc = check_in_at.replace(
-            tzinfo=timezone.utc
-        )
-    else:
-        check_in_utc = check_in_at.astimezone(
-            timezone.utc
-        )
-
-    check_in_business_date = (
-        check_in_utc
-        .astimezone(business_timezone)
-        .date()
-    )
-
-    current_business_date = (
-        datetime.now(timezone.utc)
-        .astimezone(business_timezone)
-        .date()
-    )
-
-    return (
-        check_in_business_date
-        < current_business_date
-    )
-
-
-# ============================================================
 # Current Attendance Status
 # ============================================================
 
@@ -98,85 +32,21 @@ def _is_previous_business_day(check_in_at: datetime) -> bool:
     response_model=AttendanceStatusResponse,
 )
 def status(
-    user: CurrentUser,
+    user: OperatorUser,
     db: DBSession,
 ) -> AttendanceStatusResponse:
+    """Return this operator's active attendance, including overnight shifts.
+
+    The service checks the scheduled finish and handles forgotten clock-outs.
+    This read-only endpoint leaves any rollover to the next valid clock-in.
     """
-    Return the employee's current Clock In / Clock Out status.
-
-    Normal Clocked Out response:
-
-        {
-            "checked_in": false,
-            "active_attendance": null
-        }
-
-    Normal Clocked In response:
-
-        {
-            "checked_in": true,
-            "active_attendance": {...}
-        }
-
-    Forgotten Clock Out behavior:
-
-        13 Aug:
-            Employee Clocked In but forgot to Clock Out.
-
-        14 Aug:
-            /status returns checked_in=false so Android displays
-            the Clock In button.
-
-        When the employee performs the new Clock In, the backend:
-
-            1. Marks the previous attendance as missing_clock_out.
-            2. Keeps the previous check_out_at as NULL.
-            3. Removes the old active_attendance record.
-            4. Creates the new day's attendance session.
-
-    This allows employees to continue working without losing the
-    unresolved attendance record that requires admin review.
-    """
-
-    attendance = (
-        attendance_service.get_active_attendance(
-            db,
-            user.id,
-        )
-    )
-
-    if attendance is None:
-        return AttendanceStatusResponse(
-            checked_in=False,
-            active_attendance=None,
-        )
-
-    # --------------------------------------------------------
-    # Previous-day active attendance means the employee forgot
-    # to Clock Out.
-    #
-    # Do not present this stale session as the employee's
-    # current Clock In state.
-    #
-    # Database cleanup happens during the new Clock In request
-    # so the change and creation of the new session occur in
-    # one transaction.
-    # --------------------------------------------------------
-
-    if _is_previous_business_day(
-        attendance.check_in_at
-    ):
-        return AttendanceStatusResponse(
-            checked_in=False,
-            active_attendance=None,
-        )
-
+    attendance = attendance_service.get_active_attendance(db, user.id)
     return AttendanceStatusResponse(
-        checked_in=True,
+        checked_in=attendance is not None,
         active_attendance=(
-            AttendancePublic.model_validate(
-                attendance
-            )
+            AttendancePublic.model_validate(attendance)
+            if attendance is not None
+            else None
         ),
     )
 
@@ -193,15 +63,15 @@ def status(
 def check_in(
     payload: LocationPayload,
     request: Request,
-    user: CurrentUser,
+    user: OperatorUser,
     db: DBSession,
 ) -> AttendanceActionResponse:
     """
-    Clock the currently authenticated employee in.
+    Clock the currently authenticated operator in.
 
     Backend processing:
 
-    1. Validate employee account.
+    1. Validate operator account.
     2. Validate GPS coordinates.
     3. Validate GPS accuracy.
     4. Validate geofence.
@@ -281,15 +151,15 @@ def check_in(
 def check_out(
     payload: LocationPayload,
     request: Request,
-    user: CurrentUser,
+    user: OperatorUser,
     db: DBSession,
 ) -> AttendanceActionResponse:
     """
-    Clock the currently authenticated employee out.
+    Clock the currently authenticated operator out.
 
     Backend processing:
 
-    - Validate employee account.
+    - Validate operator account.
     - Validate GPS/geofence.
     - Find current active attendance.
     - Lock attendance state.
@@ -300,8 +170,7 @@ def check_out(
     - Preserve permanent attendance history.
     - Record audit event.
 
-    After Clock Out, the employee may immediately Clock In again.
-    The next Clock In creates a new attendance session.
+    The next successful Clock In creates a new attendance session.
     """
 
     attendance, geofence = (
@@ -342,7 +211,7 @@ def check_out(
     response_model=AttendanceHistoryResponse,
 )
 def history(
-    user: CurrentUser,
+    user: OperatorUser,
     db: DBSession,
     limit: Annotated[
         int,
@@ -367,7 +236,7 @@ def history(
     ] = None,
 ) -> AttendanceHistoryResponse:
     """
-    Return employee attendance grouped by business day.
+    Return the signed-in operator's attendance grouped by business day.
 
     Example:
 
@@ -412,8 +281,8 @@ def history(
             "total_worked_display": "6h 25m"
         }
 
-    An unresolved Missing Clock Out contributes zero duration until
-    the administrator provides the correct Clock Out time.
+    An unresolved Missing Clock Out contributes zero duration to the
+    daily total.
 
     Pagination:
 
@@ -464,11 +333,11 @@ def history(
 )
 def history_day(
     attendance_date: date,
-    user: CurrentUser,
+    user: OperatorUser,
     db: DBSession,
 ) -> AttendanceDayDetailResponse:
     """
-    Return every attendance session for one business day.
+    Return the signed-in operator's sessions for one business day.
 
     Example:
 
@@ -505,12 +374,7 @@ def history_day(
     rather than incorrectly displaying a continuously increasing
     working duration.
 
-    Once an administrator supplies a valid Clock Out time, that same
-    attendance record becomes:
-
-        status = checked_out
-
-    and its duration automatically contributes to the daily total.
+    Missing clock-outs contribute zero duration to the daily total.
     """
 
     result = (

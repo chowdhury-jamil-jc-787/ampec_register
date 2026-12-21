@@ -39,7 +39,7 @@ def upgrade() -> None:
         "shifts",
         sa.Column(
             "id",
-            sa.BigInteger(),
+            sa.BigInteger().with_variant(sa.Integer(), "sqlite"),
             autoincrement=True,
             nullable=False,
         ),
@@ -80,12 +80,12 @@ def upgrade() -> None:
         ),
         sa.Column(
             "created_by_user_id",
-            sa.BigInteger(),
+            sa.BigInteger().with_variant(sa.Integer(), "sqlite"),
             nullable=True,
         ),
         sa.Column(
             "updated_by_user_id",
-            sa.BigInteger(),
+            sa.BigInteger().with_variant(sa.Integer(), "sqlite"),
             nullable=True,
         ),
         sa.Column(
@@ -151,18 +151,18 @@ def upgrade() -> None:
         "shift_assignments",
         sa.Column(
             "id",
-            sa.BigInteger(),
+            sa.BigInteger().with_variant(sa.Integer(), "sqlite"),
             autoincrement=True,
             nullable=False,
         ),
         sa.Column(
             "user_id",
-            sa.BigInteger(),
+            sa.BigInteger().with_variant(sa.Integer(), "sqlite"),
             nullable=False,
         ),
         sa.Column(
             "shift_id",
-            sa.BigInteger(),
+            sa.BigInteger().with_variant(sa.Integer(), "sqlite"),
             nullable=False,
         ),
         sa.Column(
@@ -217,12 +217,12 @@ def upgrade() -> None:
         ),
         sa.Column(
             "created_by_user_id",
-            sa.BigInteger(),
+            sa.BigInteger().with_variant(sa.Integer(), "sqlite"),
             nullable=True,
         ),
         sa.Column(
             "updated_by_user_id",
-            sa.BigInteger(),
+            sa.BigInteger().with_variant(sa.Integer(), "sqlite"),
             nullable=True,
         ),
         sa.Column(
@@ -323,13 +323,13 @@ def upgrade() -> None:
         "shift_day_overrides",
         sa.Column(
             "id",
-            sa.BigInteger(),
+            sa.BigInteger().with_variant(sa.Integer(), "sqlite"),
             autoincrement=True,
             nullable=False,
         ),
         sa.Column(
             "user_id",
-            sa.BigInteger(),
+            sa.BigInteger().with_variant(sa.Integer(), "sqlite"),
             nullable=False,
         ),
         sa.Column(
@@ -344,7 +344,7 @@ def upgrade() -> None:
         ),
         sa.Column(
             "shift_id",
-            sa.BigInteger(),
+            sa.BigInteger().with_variant(sa.Integer(), "sqlite"),
             nullable=True,
         ),
         sa.Column(
@@ -354,12 +354,12 @@ def upgrade() -> None:
         ),
         sa.Column(
             "created_by_user_id",
-            sa.BigInteger(),
+            sa.BigInteger().with_variant(sa.Integer(), "sqlite"),
             nullable=True,
         ),
         sa.Column(
             "updated_by_user_id",
-            sa.BigInteger(),
+            sa.BigInteger().with_variant(sa.Integer(), "sqlite"),
             nullable=True,
         ),
         sa.Column(

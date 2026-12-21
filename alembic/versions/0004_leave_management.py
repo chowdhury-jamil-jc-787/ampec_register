@@ -104,7 +104,7 @@ def upgrade() -> None:
 
             sa.Column(
                 "id",
-                sa.BigInteger(),
+                sa.BigInteger().with_variant(sa.Integer(), "sqlite"),
                 autoincrement=True,
                 nullable=False,
             ),
@@ -115,7 +115,7 @@ def upgrade() -> None:
 
             sa.Column(
                 "user_id",
-                sa.BigInteger(),
+                sa.BigInteger().with_variant(sa.Integer(), "sqlite"),
                 nullable=False,
             ),
 
@@ -193,7 +193,7 @@ def upgrade() -> None:
 
             sa.Column(
                 "approved_by_user_id",
-                sa.BigInteger(),
+                sa.BigInteger().with_variant(sa.Integer(), "sqlite"),
                 nullable=True,
             ),
 
@@ -211,7 +211,7 @@ def upgrade() -> None:
 
             sa.Column(
                 "rejected_by_user_id",
-                sa.BigInteger(),
+                sa.BigInteger().with_variant(sa.Integer(), "sqlite"),
                 nullable=True,
             ),
 
@@ -404,14 +404,14 @@ def upgrade() -> None:
 
             sa.Column(
                 "id",
-                sa.BigInteger(),
+                sa.BigInteger().with_variant(sa.Integer(), "sqlite"),
                 autoincrement=True,
                 nullable=False,
             ),
 
             sa.Column(
                 "leave_request_id",
-                sa.BigInteger(),
+                sa.BigInteger().with_variant(sa.Integer(), "sqlite"),
                 nullable=False,
             ),
 
@@ -514,20 +514,20 @@ def upgrade() -> None:
 
             sa.Column(
                 "id",
-                sa.BigInteger(),
+                sa.BigInteger().with_variant(sa.Integer(), "sqlite"),
                 autoincrement=True,
                 nullable=False,
             ),
 
             sa.Column(
                 "leave_request_id",
-                sa.BigInteger(),
+                sa.BigInteger().with_variant(sa.Integer(), "sqlite"),
                 nullable=False,
             ),
 
             sa.Column(
                 "uploaded_by_user_id",
-                sa.BigInteger(),
+                sa.BigInteger().with_variant(sa.Integer(), "sqlite"),
                 nullable=True,
             ),
 
@@ -557,7 +557,7 @@ def upgrade() -> None:
 
             sa.Column(
                 "file_size_bytes",
-                sa.BigInteger(),
+                sa.BigInteger().with_variant(sa.Integer(), "sqlite"),
                 nullable=False,
             ),
 

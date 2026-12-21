@@ -1,39 +1,14 @@
-"""Shift Management API schemas.
+"""Shift, assignment, override and weekly roster API contracts.
 
-Contains request/response contracts for:
-
-- Shift CRUD
-- Operator shift assignments
-- Day overrides
-- Weekly operator roster
-
-The backend remains the source of truth for final roster status.
-
-Shift names are generated automatically by the backend from:
-
-    start_time - end_time
-
-Examples:
-
-    08:00 -> 21:00
-        8am - 9pm
-
-    09:30 -> 17:30
-        9:30am - 5:30pm
-
-    18:00 -> 02:00
-        6pm - 2am
-
-Administrators do not manually enter a shift name or shift code.
-
-Approved Leave is merged into the weekly roster later by the service
-layer.
+Shift times are local business times. An earlier end time means the next
+calendar day. The service resolves approved leave and day overrides.
 """
 
-from datetime import date, time
+from datetime import date, datetime, time, timedelta
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, computed_field, field_validator, model_validator
 
+from app.core.config import settings
 from app.domain.leave_enums import LeaveType
 from app.domain.shift_enums import (
     ShiftOverrideType,
@@ -47,11 +22,24 @@ from app.schemas.common import APIModel
 # ================================================================
 
 
+def validate_shift_window(start: time, end: time, break_minutes: int) -> None:
+    """Compare recurring wall-clock times, including shifts crossing midnight."""
+    if start.tzinfo is not None or end.tzinfo is not None:
+        raise ValueError("Enter local shift times without a timezone offset.")
+    if start == end:
+        raise ValueError("Shift start and end times must differ.")
+    duration = datetime.combine(date.min, end) - datetime.combine(date.min, start)
+    if duration < timedelta(0):
+        duration += timedelta(days=1)
+    if timedelta(minutes=break_minutes) >= duration:
+        raise ValueError("Break must be shorter than the shift.")
+
+
 class ShiftCreateRequest(APIModel):
     """
     Create a Shift.
 
-    The administrator supplies the Shift times.
+    An authorized employee supplies the shift times.
 
     The backend automatically generates the Shift name from:
 
@@ -97,6 +85,11 @@ class ShiftCreateRequest(APIModel):
         value = value.strip()
 
         return value or None
+
+    @model_validator(mode="after")
+    def validate_times(self):
+        validate_shift_window(self.start_time, self.end_time, self.break_minutes)
+        return self
 
 
 class ShiftUpdateRequest(APIModel):
@@ -158,6 +151,18 @@ class ShiftUpdateRequest(APIModel):
         value = value.strip()
 
         return value or None
+
+    @model_validator(mode="after")
+    def validate_patch(self):
+        for field in ("start_time", "end_time", "break_minutes", "is_active"):
+            if field in self.model_fields_set and getattr(self, field) is None:
+                raise ValueError(f"{field} cannot be null.")
+        for value in (self.start_time, self.end_time):
+            if value is not None and value.tzinfo is not None:
+                raise ValueError("Enter local shift times without a timezone offset.")
+        if self.start_time is not None and self.end_time is not None:
+            validate_shift_window(self.start_time, self.end_time, self.break_minutes or 0)
+        return self
 
 
 class ShiftPublic(APIModel):
@@ -263,6 +268,16 @@ class ShiftAssignmentUpdateRequest(APIModel):
     sunday_on: bool | None = None
 
     is_active: bool | None = None
+
+    @model_validator(mode="after")
+    def validate_patch(self):
+        # Explicit null clears the end date of an ongoing assignment.
+        for field in self.model_fields_set - {"effective_to"}:
+            if getattr(self, field) is None:
+                raise ValueError(f"{field} cannot be null.")
+        if self.effective_from and self.effective_to and self.effective_to < self.effective_from:
+            raise ValueError("effective_to cannot precede effective_from.")
+        return self
 
 
 class ShiftAssignmentPublic(APIModel):
@@ -395,6 +410,17 @@ class ShiftDayOverrideUpdateRequest(APIModel):
 
         return value or None
 
+    @model_validator(mode="after")
+    def validate_patch(self):
+        if "override_type" in self.model_fields_set and self.override_type is None:
+            raise ValueError("override_type cannot be null.")
+        if self.override_type is not None and "shift_id" in self.model_fields_set:
+            if self.override_type == ShiftOverrideType.OFF and self.shift_id is not None:
+                raise ValueError("An off override cannot specify a shift.")
+            if self.override_type != ShiftOverrideType.OFF and self.shift_id is None:
+                raise ValueError("An on or shift change override requires a shift.")
+        return self
+
 
 class ShiftDayOverridePublic(APIModel):
     id: int
@@ -457,6 +483,17 @@ class ShiftRosterDay(APIModel):
     first_check_in_at: object | None = None
     last_check_out_at: object | None = None
 
+    @computed_field
+    @property
+    def is_overnight(self) -> bool:
+        """Whether the scheduled shift runs into the next local date."""
+        return (
+            self.status == ShiftRosterStatus.ON
+            and self.start_time is not None
+            and self.end_time is not None
+            and self.end_time < self.start_time
+        )
+
 
 class ShiftRosterOperator(APIModel):
     user_id: int
@@ -472,6 +509,12 @@ class ShiftRosterOperator(APIModel):
         default_factory=list
     )
 
+    @computed_field
+    @property
+    def scheduled_days(self) -> int:
+        """Count workdays after approved leave and day overrides are applied."""
+        return sum(day.status == ShiftRosterStatus.ON for day in self.days)
+
 
 class ShiftRosterResponse(APIModel):
     week_start: date
@@ -480,3 +523,9 @@ class ShiftRosterResponse(APIModel):
     operators: list[ShiftRosterOperator] = Field(
         default_factory=list
     )
+
+    @computed_field
+    @property
+    def timezone(self) -> str:
+        """Business timezone used to interpret roster dates and local times."""
+        return settings.business_timezone

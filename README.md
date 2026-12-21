@@ -1,5 +1,7 @@
 # Ampec Register
 
+**Deployment update** — Read [the release and setup guide](DEPLOYMENT_UPDATE.md) before upgrading. It covers the current permission rules and supersedes older workflow examples.
+
 Professional FastAPI backend for Ampec employee time attendance and guest
 visit monitoring.
 
@@ -77,7 +79,7 @@ python -m venv venv
 .\venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
 pip install -r requirements-dev.txt
-Copy-Item .env.example .env
+# Use a separate local .env for development. Never overwrite production credentials.
 ```
 
 Edit `.env` and configure either MySQL or, for a temporary API-only smoke test,
@@ -136,7 +138,8 @@ DB_PASSWORD=<strong_password>
 JWT_SECRET_KEY=<long_random_secret>
 AMPEC_LATITUDE=<real_site_latitude>
 AMPEC_LONGITUDE=<real_site_longitude>
-GEOFENCE_RADIUS_METERS=200
+GEOFENCE_RADIUS_METERS=30
+MAX_GPS_ACCURACY_METERS=30
 ```
 
 Generate a JWT secret:

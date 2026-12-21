@@ -3,12 +3,17 @@
 from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import and_, func, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy import Select, and_, func, or_, select
+from sqlalchemy.orm import Session, aliased
 
 from app.core.config import settings
+from app.core.exceptions import AppError
+from app.domain.enums import UserRole
 from app.models.active_attendance import ActiveAttendance
 from app.models.attendance import Attendance, AttendanceWeeklyRemark
+from app.models.team_assignment import TeamAssignment
+from app.models.user import User
+from app.repositories.users import UserRepository
 
 
 def _business_timezone() -> ZoneInfo:
@@ -42,8 +47,54 @@ def _business_date_range_utc(value: date) -> tuple[datetime, datetime]:
 class AttendanceRepository:
     """Keep every clock-in/out pair as a separate permanent attendance row."""
 
-    def __init__(self, db: Session) -> None:
+    def __init__(self, db: Session, *, actor: User | None = None) -> None:
+        """Pass the authenticated actor for management queries.
+
+        Personal session methods use the operator ID supplied by the service.
+        Routes and services remain responsible for feature permissions.
+        """
         self.db = db
+        self._actor = actor
+
+    def _report_user_ids(self, *, historical: bool = False) -> Select[tuple[int]]:
+        """Restrict reports in SQL before aggregation, sorting or pagination."""
+        actor = self._actor
+        if actor is None:
+            raise AppError(403, "insufficient_permissions", "Attendance access denied")
+
+        if historical and actor.role == UserRole.ADMIN.value:
+            # Preserve legacy employee records and deactivated accounts for payroll.
+            return select(User.id).where(
+                User.role.in_((UserRole.OPERATOR.value, UserRole.EMPLOYEE.value)),
+                UserRepository._active_actor_exists(actor, UserRole.ADMIN),
+            ).correlate(None)
+
+        return UserRepository(self.db).active_operator_ids_query(actor=actor)
+
+    def _require_remark_editor(self, user_id: int) -> User:
+        """Lock the active assignment even when the remark does not exist yet."""
+        actor = self._actor
+        if actor is not None and actor.is_active and actor.role == UserRole.EMPLOYEE.value:
+            supervisor = aliased(User)
+            stmt = (
+                select(TeamAssignment.id)
+                .join(supervisor, supervisor.id == TeamAssignment.supervisor_id)
+                .join(User, User.id == TeamAssignment.operator_id)
+                .where(
+                    supervisor.id == actor.id,
+                    supervisor.role == UserRole.EMPLOYEE.value,
+                    supervisor.is_active.is_(True),
+                    TeamAssignment.is_active.is_(True),
+                    User.id == user_id,
+                    User.role == UserRole.OPERATOR.value,
+                    User.is_active.is_(True),
+                )
+                .with_for_update()
+            )
+            if self.db.scalar(stmt) is not None:
+                return actor
+
+        raise AppError(403, "insufficient_permissions", "Cannot edit this weekly remark")
 
     def get_active_link(self, user_id: int, *, for_update: bool = False) -> ActiveAttendance | None:
         stmt = select(ActiveAttendance).where(ActiveAttendance.user_id == user_id)
@@ -120,6 +171,7 @@ class AttendanceRepository:
         self, *, cursor_id: int | None, limit: int, user_id: int | None = None,
     ) -> list[Attendance]:
         stmt = select(Attendance).where(
+            Attendance.user_id.in_(self._report_user_ids(historical=True)),
             Attendance.status == "missing_clock_out",
             Attendance.check_out_at.is_(None),
         )
@@ -130,12 +182,13 @@ class AttendanceRepository:
         return list(self.db.scalars(stmt.order_by(Attendance.id.desc()).limit(limit)))
 
     def count_missing_clock_out_for_user(self, *, user_id: int) -> int:
-        stmt = select(Attendance.id).where(
+        stmt = select(func.count(Attendance.id)).where(
             Attendance.user_id == user_id,
+            Attendance.user_id.in_(self._report_user_ids(historical=True)),
             Attendance.status == "missing_clock_out",
             Attendance.check_out_at.is_(None),
         )
-        return len(self.db.scalars(stmt).all())
+        return int(self.db.scalar(stmt) or 0)
 
     def list_for_user(
         self, *, user_id: int, cursor_id: int | None, limit: int,
@@ -243,12 +296,14 @@ class AttendanceRepository:
         self, *, cursor_id: int | None, limit: int, status: str | None = None,
         start_date: date | None = None, end_date: date | None = None,
     ) -> list[Attendance]:
-        """Admin listing; date filters are inclusive Sydney clock-in dates."""
+        """Management listing. Date filters are inclusive Sydney clock-in dates."""
 
         if start_date is not None and end_date is not None and start_date > end_date:
             raise ValueError("start_date must be on or before end_date")
 
-        stmt = select(Attendance)
+        stmt = select(Attendance).where(
+            Attendance.user_id.in_(self._report_user_ids(historical=True)),
+        )
 
         if start_date is not None:
             stmt = stmt.where(
@@ -279,6 +334,7 @@ class AttendanceRepository:
     def count_clock_ins_on_business_day(self, *, business_date: date) -> int:
         start_at, end_at = _business_date_range_utc(business_date)
         stmt = select(func.count(Attendance.id)).where(
+            Attendance.user_id.in_(self._report_user_ids()),
             Attendance.check_in_at >= start_at,
             Attendance.check_in_at < end_at,
         )
@@ -287,6 +343,7 @@ class AttendanceRepository:
     def count_clock_outs_on_business_day(self, *, business_date: date) -> int:
         start_at, end_at = _business_date_range_utc(business_date)
         stmt = select(func.count(Attendance.id)).where(
+            Attendance.user_id.in_(self._report_user_ids()),
             Attendance.status == "checked_out",
             Attendance.check_out_at.is_not(None),
             Attendance.check_out_at >= start_at,
@@ -299,6 +356,7 @@ class AttendanceRepository:
     ) -> list[Attendance]:
         start_at, end_at = _business_date_range_utc(business_date)
         stmt = select(Attendance).where(
+            Attendance.user_id.in_(self._report_user_ids()),
             Attendance.check_in_at >= start_at,
             Attendance.check_in_at < end_at,
         ).order_by(
@@ -312,6 +370,7 @@ class AttendanceRepository:
     ) -> list[int]:
         start_at, end_at = _business_date_range_utc(business_date)
         stmt = select(Attendance.user_id).where(
+            Attendance.user_id.in_(self._report_user_ids()),
             Attendance.check_in_at >= start_at,
             Attendance.check_in_at < end_at,
         ).distinct().order_by(Attendance.user_id.asc())
@@ -322,6 +381,7 @@ class AttendanceRepository:
     ) -> int:
         start_at, end_at = _business_date_range_utc(business_date)
         stmt = select(func.count(func.distinct(Attendance.user_id))).where(
+            Attendance.user_id.in_(self._report_user_ids()),
             Attendance.check_in_at >= start_at,
             Attendance.check_in_at < end_at,
         )
@@ -333,8 +393,12 @@ class AttendanceRepository:
         start_at, end_at = _business_date_range_utc(business_date)
         stmt = select(Attendance).join(
             ActiveAttendance,
-            ActiveAttendance.attendance_id == Attendance.id,
+            and_(
+                ActiveAttendance.attendance_id == Attendance.id,
+                ActiveAttendance.user_id == Attendance.user_id,
+            ),
         ).where(
+            Attendance.user_id.in_(self._report_user_ids()),
             Attendance.check_in_at >= start_at,
             Attendance.check_in_at < end_at,
             Attendance.status == "checked_in",
@@ -349,8 +413,12 @@ class AttendanceRepository:
         start_at, end_at = _business_date_range_utc(business_date)
         stmt = select(func.count(Attendance.id)).join(
             ActiveAttendance,
-            ActiveAttendance.attendance_id == Attendance.id,
+            and_(
+                ActiveAttendance.attendance_id == Attendance.id,
+                ActiveAttendance.user_id == Attendance.user_id,
+            ),
         ).where(
+            Attendance.user_id.in_(self._report_user_ids()),
             Attendance.check_in_at >= start_at,
             Attendance.check_in_at < end_at,
             Attendance.status == "checked_in",
@@ -380,6 +448,7 @@ class AttendanceRepository:
         )
 
         stmt = select(Attendance).where(
+            Attendance.user_id.in_(self._report_user_ids(historical=True)),
             Attendance.check_in_at >= start_at,
             Attendance.check_in_at < end_at,
         )
@@ -401,7 +470,7 @@ class AttendanceRepository:
         self, *, user_id: int, week_start_date: date,
         for_update: bool = False,
     ) -> AttendanceWeeklyRemark | None:
-        """Read one employee remark for a Wednesday pay week."""
+        """Read one operator remark for a Wednesday pay week."""
 
         if week_start_date.weekday() != 2:
             raise ValueError("week_start_date must be a Wednesday")
@@ -410,6 +479,7 @@ class AttendanceRepository:
             raise ValueError("user_id must be positive")
 
         stmt = select(AttendanceWeeklyRemark).where(
+            AttendanceWeeklyRemark.user_id.in_(self._report_user_ids(historical=True)),
             AttendanceWeeklyRemark.user_id == user_id,
             AttendanceWeeklyRemark.week_start_date == week_start_date,
         )
@@ -427,6 +497,7 @@ class AttendanceRepository:
             raise ValueError("week_start_date must be a Wednesday")
 
         stmt = select(AttendanceWeeklyRemark).where(
+            AttendanceWeeklyRemark.user_id.in_(self._report_user_ids(historical=True)),
             AttendanceWeeklyRemark.week_start_date == week_start_date,
         ).order_by(AttendanceWeeklyRemark.user_id.asc())
 
@@ -448,6 +519,10 @@ class AttendanceRepository:
 
         if not normalized or len(normalized) > 5000:
             raise ValueError("remarks must be between 1 and 5000 characters")
+
+        editor = self._require_remark_editor(user_id)
+        if editor.id != actor_id:
+            raise AppError(403, "insufficient_permissions", "Invalid remark author")
 
         entry = self.get_weekly_remark(
             user_id=user_id,
@@ -477,6 +552,7 @@ class AttendanceRepository:
     ) -> bool:
         """Delete a remark, not attendance; transaction is owned by service."""
 
+        self._require_remark_editor(user_id)
         entry = self.get_weekly_remark(
             user_id=user_id,
             week_start_date=week_start_date,

@@ -1,3 +1,5 @@
+See [the current release guide](../../DEPLOYMENT_UPDATE.md) before upgrading.
+
 # cPanel production deployment
 
 The current Ampec server uses cPanel Application Manager / Passenger. FastAPI
@@ -22,7 +24,7 @@ cd ~/register.ampecportal.com
 python3.11 -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env
+# Preserve the private .env already supplied with this package.
 ```
 
 Edit `.env`, then:

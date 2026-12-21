@@ -116,13 +116,9 @@ def get_role_permissions(
         operator
         employee
 
-    Admin is special.
-
-    The Admin backend role has the same permanent authorization
-    bypass used by require_permission(), therefore Admin always
-    receives every defined PermissionCode.
-
-    Operator and Employee permissions come from role_permissions.
+    The mandatory role limits apply before database grants. Admins monitor
+    schedules and attendance. Only assigned employees can write schedules,
+    and only operators use personal attendance routes.
 
     User.access_page is never used for backend authorization.
     """
@@ -171,8 +167,6 @@ def replace_role_permissions(
 
         {
             "permissions": [
-                "dashboard.view",
-                "attendance.view",
                 "guests.view",
                 "leave.view"
             ]
@@ -188,7 +182,7 @@ def replace_role_permissions(
     Unknown permission codes are rejected.
 
     Admin permissions are protected and cannot be modified because
-    Admin has a permanent backend authorization bypass.
+    the application defines the effective Admin permissions.
 
     Every actual role-permission change is written to the audit log
     using:

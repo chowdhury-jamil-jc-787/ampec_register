@@ -42,3 +42,5 @@ tzdata==2026.3
 uvicorn==0.52.1
 watchfiles==1.2.0
 websockets==17.0.1
+a2wsgi==1.10.11
+redis==8.2.1

@@ -1,25 +1,35 @@
-"""Employee attendance transaction and history logic."""
+"""Operator attendance transactions, roster eligibility and personal history."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
+from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload, lazyload
 
 from app.core.config import settings
 from app.core.exceptions import AppError
 from app.core.time import utc_now
-from app.domain.enums import AttendanceStatus, AuditEventType
+from app.domain.enums import AttendanceStatus, AuditEventType, UserRole
+from app.domain.leave_enums import LeaveRequestStatus
+from app.domain.shift_enums import ShiftOverrideType
 from app.models.attendance import Attendance
+from app.models.audit_event import AuditEvent
+from app.models.leave_request import LeaveRequest
+from app.models.leave_request_date import LeaveRequestDate
+from app.models.shift import Shift
+from app.models.shift_assignment import ShiftAssignment
+from app.models.shift_day_override import ShiftDayOverride
 from app.models.user import User
 from app.repositories.attendance import AttendanceRepository
-from app.repositories.users import UserRepository
 from app.schemas.attendance import LocationPayload
 from app.services.audit import AuditContext, record_event
 from app.services.geofence import GeofenceResult, verify_location
+from app.services.shifts import _assignment_weekday_enabled, _find_assignment_for_date
 
 
 # ============================================================
@@ -169,6 +179,196 @@ def _day_utc_boundaries(
 
 
 # ============================================================
+# Operator and shift eligibility
+# ============================================================
+
+
+def _early_clock_in_window() -> timedelta:
+    return timedelta(minutes=settings.early_clock_in_minutes)
+
+
+@dataclass(frozen=True, slots=True)
+class _ShiftWindow:
+    roster_date: date
+    shift_id: int
+    assignment_id: int | None
+    override_id: int | None
+    start_utc: datetime
+    end_utc: datetime
+
+    @property
+    def opens_utc(self) -> datetime:
+        return self.start_utc - _early_clock_in_window()
+
+
+def _lock_operator(db: Session, user_id: int) -> User:
+    """Re-read the role under the lock, even if authentication cached the user."""
+    user = db.scalar(
+        select(User)
+        .where(User.id == user_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if user is None or not user.is_active:
+        raise AppError(401, "inactive_user", "User account is inactive")
+    if user.role != UserRole.OPERATOR.value:
+        raise AppError(403, "insufficient_permissions", "Only operators can record attendance.")
+    return user
+
+
+def _shift_window(
+    day: date,
+    shift: Shift,
+    assignment_id: int | None,
+    override_id: int | None,
+) -> _ShiftWindow | None:
+    """Build local endpoints separately so DST changes do not shift the finish."""
+    if not shift.is_active or shift.start_time == shift.end_time:
+        return None
+
+    tz = _business_timezone()
+    end_day = day + timedelta(days=1) if shift.end_time < shift.start_time else day
+    start = datetime.combine(day, shift.start_time, tzinfo=tz).astimezone(timezone.utc)
+    end = datetime.combine(end_day, shift.end_time, tzinfo=tz).astimezone(timezone.utc)
+    if end <= start:
+        return None
+    return _ShiftWindow(day, shift.id, assignment_id, override_id, start, end)
+
+
+def _require_scheduled_shift(db: Session, user_id: int, now: datetime) -> _ShiftWindow:
+    """Check one operator's roster using the server clock and business timezone.
+
+    A shift belongs to its start date. Yesterday may run past midnight and
+    tomorrow may open for early clock-in today. Approved leave takes priority
+    over a day override, which takes priority over the recurring assignment.
+    """
+    instant = _as_utc_aware(now)
+    tz = _business_timezone()
+    today = instant.astimezone(tz).date()
+    first = today - timedelta(days=1)
+    last = (instant + _early_clock_in_window()).astimezone(tz).date()
+
+    # Bound the work to the operator and nearby roster dates. Current
+    # reads avoid reusing an older MySQL snapshot taken during authentication.
+    assignments = list(db.scalars(
+        select(ShiftAssignment)
+        .where(
+            ShiftAssignment.user_id == user_id,
+            ShiftAssignment.is_active.is_(True),
+            ShiftAssignment.effective_from <= last,
+            or_(ShiftAssignment.effective_to.is_(None), ShiftAssignment.effective_to >= first),
+        )
+        .options(lazyload("*"), joinedload(ShiftAssignment.shift).lazyload("*"))
+        .with_for_update(read=True)
+        .execution_options(populate_existing=True)
+    ))
+    overrides = {
+        row.override_date: row
+        for row in db.scalars(
+            select(ShiftDayOverride)
+            .where(
+                ShiftDayOverride.user_id == user_id,
+                ShiftDayOverride.override_date.between(first, last),
+            )
+            .options(lazyload("*"), joinedload(ShiftDayOverride.shift).lazyload("*"))
+            .with_for_update(read=True)
+            .execution_options(populate_existing=True)
+        )
+    }
+    leave_dates = set(db.scalars(
+        select(LeaveRequestDate.leave_date)
+        .join(LeaveRequest, LeaveRequest.id == LeaveRequestDate.leave_request_id)
+        .where(
+            LeaveRequest.user_id == user_id,
+            LeaveRequest.status == LeaveRequestStatus.APPROVED.value,
+            LeaveRequestDate.leave_date.between(first, last),
+        )
+        .with_for_update(read=True)
+    ))
+
+    eligible: list[_ShiftWindow] = []
+    today_window = None
+    for offset in range((last - first).days + 1):
+        day = first + timedelta(days=offset)
+        if day in leave_dates:
+            continue
+        override = overrides.get(day)
+        assignment = _find_assignment_for_date(assignments, day)
+        if override is not None:
+            if override.override_type not in (ShiftOverrideType.ON, ShiftOverrideType.SHIFT_CHANGE):
+                continue
+            shift = override.shift
+        elif assignment is not None and _assignment_weekday_enabled(assignment, day):
+            shift = assignment.shift
+        else:
+            continue
+        if shift is None:
+            continue
+
+        window = _shift_window(
+            day, shift,
+            assignment.id if assignment is not None else None,
+            override.id if override is not None else None,
+        )
+        if window is None:
+            continue
+        if day == today:
+            today_window = window
+        if window.opens_utc <= instant < window.end_utc:
+            eligible.append(window)
+
+    if eligible:
+        # Prefer a shift already in progress over the next early-entry window.
+        return max(eligible, key=lambda w: (w.start_utc <= instant, w.start_utc))
+    if today in leave_dates:
+        raise AppError(403, "approved_leave", "You are on approved leave today.")
+    if today_window is None:
+        raise AppError(403, "no_scheduled_shift", "No shift is scheduled for you today.")
+    if instant < today_window.opens_utc:
+        opens = today_window.opens_utc.astimezone(tz)
+        raise AppError(
+            403,
+            "too_early_to_clock_in",
+            f"Clock in from {opens:%H:%M}.",
+            {"earliest_clock_in": opens.isoformat()},
+        )
+    raise AppError(403, "shift_ended", "Your scheduled shift has ended.")
+
+
+def _scheduled_end(db: Session, attendance: Attendance, now: datetime) -> datetime | None:
+    """Read the original finish only for open sessions that crossed midnight.
+
+    The check-in audit event preserves the scheduled finish even when a
+    supervisor later edits the roster. Legacy sessions retain daily rollover.
+    """
+    if (
+        attendance.status != AttendanceStatus.CHECKED_IN.value
+        or attendance.check_out_at is not None
+        or attendance.check_in_at is None
+        or _business_date(attendance.check_in_at) >= _business_date(now)
+    ):
+        return None
+    metadata = db.scalar(
+        select(AuditEvent.metadata_json)
+        .where(
+            AuditEvent.target_type == "attendance",
+            AuditEvent.target_id == str(attendance.id),
+            AuditEvent.actor_user_id == attendance.user_id,
+            AuditEvent.event_type == AuditEventType.ATTENDANCE_CHECK_IN.value,
+        )
+        .order_by(AuditEvent.id.desc())
+        .limit(1)
+    )
+    value = metadata.get("scheduled_end_utc") if isinstance(metadata, dict) else None
+    if not isinstance(value, str):
+        return None
+    try:
+        return _as_utc_aware(datetime.fromisoformat(value))
+    except ValueError:
+        return None
+
+
+# ============================================================
 # Attendance State Helpers
 # ============================================================
 
@@ -177,6 +377,7 @@ def _is_missing_clock_out(
     attendance: Attendance,
     *,
     current_time: datetime | None = None,
+    scheduled_end: datetime | None = None,
 ) -> bool:
     """
     Return True when an attendance session should be treated as
@@ -186,7 +387,7 @@ def _is_missing_clock_out(
 
     1. It has explicitly been marked missing_clock_out, OR
     2. It still has no Clock Out and its Clock In belongs to an
-       earlier business day.
+       earlier business day with no ongoing scheduled shift.
 
     The second condition protects history from displaying an
     unrealistic running duration before the next Clock In has had
@@ -205,20 +406,20 @@ def _is_missing_clock_out(
     if attendance.check_in_at is None:
         return False
 
-    return (
-        _business_date(attendance.check_in_at)
-        < _current_business_date(current_time)
-    )
+    now = current_time or utc_now()
+    if _business_date(attendance.check_in_at) >= _business_date(now):
+        return False
+    return scheduled_end is None or _as_utc_aware(now) > _as_utc_aware(scheduled_end)
 
 
 def _is_current_active_session(
     attendance: Attendance,
     *,
     current_time: datetime | None = None,
+    scheduled_end: datetime | None = None,
 ) -> bool:
     """
-    Return True only when this is a valid active attendance session
-    for the current business day.
+    Include open overnight sessions through their scheduled finish.
     """
 
     if attendance.check_out_at is not None:
@@ -227,6 +428,7 @@ def _is_current_active_session(
     if _is_missing_clock_out(
         attendance,
         current_time=current_time,
+        scheduled_end=scheduled_end,
     ):
         return False
 
@@ -245,6 +447,7 @@ def _session_duration_seconds(
     attendance: Attendance,
     *,
     current_time: datetime | None = None,
+    scheduled_end: datetime | None = None,
 ) -> int:
     """
     Calculate one attendance session duration in seconds.
@@ -252,11 +455,11 @@ def _session_duration_seconds(
     Completed session:
         check_out_at - check_in_at
 
-    Current-day active session:
+    Active session:
         current UTC time - check_in_at
 
     Missing Clock Out:
-        0 seconds until administrator corrects the Clock Out.
+        0 seconds until corrected.
 
     This prevents an unresolved missing attendance from incorrectly
     showing 20, 30, 40+ hours of worked time.
@@ -268,6 +471,7 @@ def _session_duration_seconds(
     if _is_missing_clock_out(
         attendance,
         current_time=current_time,
+        scheduled_end=scheduled_end,
     ):
         return 0
 
@@ -340,6 +544,7 @@ def _attendance_session_to_dict(
     attendance: Attendance,
     *,
     current_time: datetime | None = None,
+    scheduled_end: datetime | None = None,
 ) -> dict:
     """
     Convert one Attendance record into a history-session dictionary.
@@ -358,17 +563,20 @@ def _attendance_session_to_dict(
     missing_clock_out = _is_missing_clock_out(
         attendance,
         current_time=now,
+        scheduled_end=scheduled_end,
     )
 
     active = _is_current_active_session(
         attendance,
         current_time=now,
+        scheduled_end=scheduled_end,
     )
 
     duration_seconds = (
         _session_duration_seconds(
             attendance,
             current_time=now,
+            scheduled_end=scheduled_end,
         )
     )
 
@@ -466,14 +674,14 @@ def _build_day_summary(
     sessions: list[Attendance],
     *,
     include_sessions: bool,
+    db: Session | None = None,
 ) -> dict:
     """
     Build attendance summary for one business day.
 
     Worked time is calculated by summing each valid session.
 
-    Missing Clock Out sessions contribute 0 minutes until an admin
-    enters the correct Clock Out time.
+    Unresolved missing clock-outs contribute zero minutes.
 
     Example:
 
@@ -491,6 +699,7 @@ def _build_day_summary(
         _attendance_session_to_dict(
             attendance,
             current_time=current_time,
+            scheduled_end=_scheduled_end(db, attendance, current_time) if db is not None else None,
         )
         for attendance in sessions
     ]
@@ -613,7 +822,7 @@ def _resolve_previous_day_active_session(
         Existing active session remains active and the new Clock In
         must be rejected.
 
-    Previous business day:
+    Previous business day after the scheduled finish:
         Existing attendance becomes missing_clock_out.
         check_out_at remains NULL.
         ActiveAttendance link is removed.
@@ -644,7 +853,7 @@ def _resolve_previous_day_active_session(
         for_update=True,
     )
 
-    if attendance is None:
+    if attendance is None or attendance.user_id != user.id:
         raise AppError(
             409,
             "attendance_state_invalid",
@@ -677,11 +886,14 @@ def _resolve_previous_day_active_session(
     )
 
     # --------------------------------------------------------
-    # Same-day active attendance:
-    # employee is genuinely already Clocked In.
+    # A valid overnight session also blocks a duplicate Clock In.
     # --------------------------------------------------------
 
-    if active_business_date >= today_business_date:
+    if active_business_date >= today_business_date or not _is_missing_clock_out(
+        attendance,
+        current_time=current_time,
+        scheduled_end=_scheduled_end(repository.db, attendance, current_time),
+    ):
         raise AppError(
             409,
             "already_checked_in",
@@ -763,7 +975,7 @@ def get_active_attendance(
     user_id: int,
 ) -> Attendance | None:
     """
-    Return the user's currently linked active attendance.
+    Return the current session, including shifts that cross midnight.
 
     This is a read-only operation.
 
@@ -779,18 +991,33 @@ def get_active_attendance(
         user_id
     )
 
-    return (
-        repository.get_attendance(
-            link.attendance_id
-        )
-        if link
-        else None
-    )
+    if link is None:
+        return None
+    attendance = repository.get_attendance(link.attendance_id)
+    if attendance is None or attendance.user_id != user_id:
+        return None
+    now = utc_now()
+    if not _is_current_active_session(
+        attendance,
+        current_time=now,
+        scheduled_end=_scheduled_end(db, attendance, now),
+    ):
+        return None
+    return attendance
 
 
 # ============================================================
 # Clock In
 # ============================================================
+
+
+def _verify_attendance_location(location: LocationPayload) -> GeofenceResult:
+    """Older clients omit captured_at. New clients should send the fix timestamp."""
+    if settings.geofence_enabled and location.captured_at is not None:
+        age = _as_utc_aware(utc_now()) - location.captured_at
+        if age > timedelta(seconds=60) or age < -timedelta(seconds=15):
+            raise AppError(422, "stale_location", "Refresh your location and try again.")
+    return verify_location(location.latitude, location.longitude, location.accuracy)
 
 
 def check_in(
@@ -800,82 +1027,25 @@ def check_in(
     location: LocationPayload,
     context: AuditContext,
 ) -> tuple[Attendance, GeofenceResult]:
-    """
-    Clock an employee in.
+    """Clock an active operator in during a valid roster window.
 
-    Rules:
+    Clock-in opens within the configured early window and closes at the
+    scheduled finish. Duplicate prevention, rollover, session creation
+    and the audit event use the same transaction."""
 
-    1. Validate geofence.
-    2. Lock and validate the employee.
-    3. Check ActiveAttendance.
-    4. If active session is from TODAY:
-           reject as already_checked_in.
-    5. If active session is from a PREVIOUS business day:
-           mark old attendance as missing_clock_out,
-           leave check_out_at NULL,
-           remove old ActiveAttendance,
-           record audit event.
-    6. Create today's new attendance session.
-    7. Create new ActiveAttendance.
-    8. Record Clock In audit event.
-    9. Commit everything atomically.
-
-    Example:
-
-        13 Aug 08:00 Clock In
-        Employee forgets Clock Out
-
-        14 Aug 08:05 Clock In
-
-        Backend automatically changes:
-
-            13 Aug:
-                status = missing_clock_out
-                check_out_at = NULL
-
-            14 Aug:
-                new attendance
-                status = checked_in
-    """
-
-    geofence = verify_location(
-        location.latitude,
-        location.longitude,
-        location.accuracy,
-    )
+    geofence = _verify_attendance_location(location)
 
     repository = AttendanceRepository(
         db
     )
 
     try:
-        locked_user = UserRepository(
-            db
-        ).get_by_id_for_update(
-            user.id
-        )
-
-        if (
-            locked_user is None
-            or not locked_user.is_active
-        ):
-            raise AppError(
-                401,
-                "inactive_user",
-                "User account is inactive",
-            )
+        user = _lock_operator(db, user.id)
 
         now = utc_now()
 
-        # ----------------------------------------------------
-        # Handle any currently linked attendance.
-        #
-        # Same day:
-        #   reject duplicate Clock In.
-        #
-        # Previous day:
-        #   mark Missing Clock Out and allow new Clock In.
-        # ----------------------------------------------------
+        # Validate eligibility before changing any unresolved attendance.
+        window = _require_scheduled_shift(db, user.id, now)
 
         _resolve_previous_day_active_session(
             repository=repository,
@@ -944,6 +1114,12 @@ def check_in(
                 attendance.id
             ),
             metadata={
+                "shift_id": window.shift_id,
+                "assignment_id": window.assignment_id,
+                "override_id": window.override_id,
+                "roster_date": window.roster_date.isoformat(),
+                "scheduled_start_utc": window.start_utc.isoformat(),
+                "scheduled_end_utc": window.end_utc.isoformat(),
                 "distance_meters": (
                     round(
                         geofence.distance_meters,
@@ -991,48 +1167,18 @@ def check_out(
     location: LocationPayload,
     context: AuditContext,
 ) -> tuple[Attendance, GeofenceResult]:
-    """
-    Clock the employee out normally.
+    """Close the operator's current session after geofence validation.
 
-    Existing behavior remains:
-    - Geofence verification
-    - User validation
-    - Active attendance lookup
-    - Row locking
-    - Clock Out GPS recording
-    - ActiveAttendance deletion
-    - Audit logging
+    A shift ending or a roster edit must never prevent clock-out."""
 
-    After normal Clock Out, the employee may Clock In again and
-    a new Attendance row will be created.
-    """
-
-    geofence = verify_location(
-        location.latitude,
-        location.longitude,
-        location.accuracy,
-    )
+    geofence = _verify_attendance_location(location)
 
     repository = AttendanceRepository(
         db
     )
 
     try:
-        locked_user = UserRepository(
-            db
-        ).get_by_id_for_update(
-            user.id
-        )
-
-        if (
-            locked_user is None
-            or not locked_user.is_active
-        ):
-            raise AppError(
-                401,
-                "inactive_user",
-                "User account is inactive",
-            )
+        user = _lock_operator(db, user.id)
 
         link = repository.get_active_link(
             user.id,
@@ -1056,7 +1202,7 @@ def check_out(
             )
         )
 
-        if attendance is None:
+        if attendance is None or attendance.user_id != user.id:
             raise AppError(
                 409,
                 "attendance_state_invalid",
@@ -1241,6 +1387,7 @@ def get_attendance_history(
                 attendance_date,
                 sessions,
                 include_sessions=False,
+                db=db,
             )
         )
 
@@ -1287,7 +1434,7 @@ def get_attendance_day(
         is_active = false
         is_missing_clock_out = true
 
-    Once an administrator supplies the correct Clock Out time,
+    Once a missing Clock Out time is corrected,
     the same attendance record will become checked_out and its
     duration will automatically be included in the daily total.
     """
@@ -1314,4 +1461,5 @@ def get_attendance_day(
         attendance_date,
         sessions,
         include_sessions=True,
+        db=db,
     )

@@ -37,12 +37,15 @@ from __future__ import annotations
 from datetime import date, time, timedelta
 from zoneinfo import ZoneInfo
 
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.api.deps import role_allows_permission
 from app.core.config import settings
 from app.core.exceptions import AppError
-from app.domain.leave_enums import LeaveType
+from app.domain.enums import PermissionCode, UserRole
+from app.domain.leave_enums import LeaveRequestStatus, LeaveType
 from app.domain.shift_enums import (
     ShiftAuditEventType,
     ShiftOverrideType,
@@ -52,7 +55,9 @@ from app.models.shift import Shift
 from app.models.shift_assignment import ShiftAssignment
 from app.models.shift_day_override import ShiftDayOverride
 from app.models.user import User
-from app.repositories.leave_requests import LeaveRequestRepository
+from app.models.leave_request import LeaveRequest
+from app.models.leave_request_date import LeaveRequestDate
+from app.repositories.permissions import PermissionRepository
 from app.repositories.shifts import ShiftRepository
 from app.schemas.shift import (
     ShiftAssignmentCreateRequest,
@@ -64,7 +69,9 @@ from app.schemas.shift import (
     ShiftRosterOperator,
     ShiftRosterResponse,
     ShiftUpdateRequest,
+    validate_shift_window,
 )
+from app.services.schedule_notifications import notify_schedule_change
 from app.services.audit import (
     AuditContext,
     record_event,
@@ -170,7 +177,7 @@ def _generate_shift_name(
 ) -> str:
     """Generate the Shift name from Start Time and End Time.
 
-    The administrator does not manually enter a Shift name.
+    The scheduler does not manually enter a Shift name.
 
     Examples:
 
@@ -429,6 +436,9 @@ def _record_shift_event(
 ) -> None:
     """Write one Shift Management audit event."""
 
+    notify_schedule_change(
+        db, event=event_type, target_id=target_id, metadata=metadata, today=_business_today(),
+    )
     record_event(
         db,
         event_type=event_type.value,
@@ -448,14 +458,28 @@ def _record_shift_event(
 # ============================================================
 
 
+def _management_repository(
+    db: Session, actor: User | None, permission: PermissionCode,
+) -> ShiftRepository:
+    """Apply mandatory role limits before checking configurable permissions."""
+    if (
+        actor is None or actor.id is None or not actor.is_active
+        or not role_allows_permission(actor.role, permission.value)
+        or (actor.role != UserRole.ADMIN.value and not PermissionRepository(db).role_has_permission(
+            role=actor.role, permission_code=permission.value,
+        ))
+    ):
+        raise AppError(403, "insufficient_permissions", "Schedule access denied")
+    return ShiftRepository(db, actor=actor)
+
+
 def get_shift(
     db: Session,
     *,
+    actor: User | None = None,
     shift_id: int,
 ) -> Shift:
-    repository = ShiftRepository(
-        db
-    )
+    repository = _management_repository(db, actor, PermissionCode.SHIFTS_VIEW)
 
     shift = repository.get_shift(
         shift_id
@@ -479,13 +503,12 @@ def get_shift(
 def list_shifts(
     db: Session,
     *,
+    actor: User | None = None,
     limit: int,
     cursor_id: int | None = None,
     active: bool | None = None,
 ) -> list[Shift]:
-    return ShiftRepository(
-        db
-    ).list_shifts(
+    return _management_repository(db, actor, PermissionCode.SHIFTS_VIEW).list_shifts(
         limit=limit,
         cursor_id=cursor_id,
         active=active,
@@ -506,7 +529,7 @@ def create_shift(
 ) -> Shift:
     """Create a Shift with an automatically generated name.
 
-    The administrator supplies only the Shift times and optional
+    The scheduler supplies only the Shift times and optional
     configuration.
 
     Example:
@@ -521,9 +544,7 @@ def create_shift(
     Shift code is no longer part of Shift Management.
     """
 
-    repository = ShiftRepository(
-        db
-    )
+    repository = _management_repository(db, actor, PermissionCode.SHIFTS_MANAGE)
 
     generated_name = (
         _generate_shift_name(
@@ -646,13 +667,9 @@ def update_shift(
     Shift code is no longer part of Shift Management.
     """
 
-    repository = ShiftRepository(
-        db
-    )
+    repository = _management_repository(db, actor, PermissionCode.SHIFTS_MANAGE)
 
-    shift = repository.get_shift(
-        shift_id
-    )
+    shift = repository.get_shift(shift_id, for_update=True)
 
     if shift is None:
         raise AppError(
@@ -717,19 +734,25 @@ def update_shift(
             "Shift end time is required",
         )
 
-    shift.start_time = (
-        final_start_time
-    )
+    # A partial update may shorten the shift without replacing its saved break.
+    if payload.model_fields_set & {"start_time", "end_time", "break_minutes"}:
+        final_break = payload.break_minutes if "break_minutes" in payload.model_fields_set else shift.break_minutes
+        if final_break is None:
+            raise AppError(422, "shift_break_minutes_required", "Shift break minutes cannot be empty")
+        try:
+            validate_shift_window(final_start_time, final_end_time, final_break)
+        except ValueError as exc:
+            raise AppError(422, "invalid_shift_window", str(exc)) from exc
+        shift.break_minutes = final_break
 
-    shift.end_time = (
-        final_end_time
-    )
+    shift.start_time = final_start_time
+    shift.end_time = final_end_time
 
     # ------------------------------------------------------------
     # Name is never manually edited.
     #
     # Always recalculate it from the final times so even an older
-    # legacy Shift becomes consistent the next time Admin edits it.
+    # legacy Shift becomes consistent the next time a scheduler edits it.
     # ------------------------------------------------------------
 
     shift.name = (
@@ -742,24 +765,6 @@ def update_shift(
             ),
         )
     )
-
-    if (
-        "break_minutes"
-        in payload.model_fields_set
-    ):
-        if payload.break_minutes is None:
-            raise AppError(
-                422,
-                "shift_break_minutes_required",
-                (
-                    "Shift break minutes "
-                    "cannot be empty"
-                ),
-            )
-
-        shift.break_minutes = (
-            payload.break_minutes
-        )
 
     if (
         "description"
@@ -881,13 +886,9 @@ def delete_shift(
     deactivated instead of permanently deleted.
     """
 
-    repository = ShiftRepository(
-        db
-    )
+    repository = _management_repository(db, actor, PermissionCode.SHIFTS_MANAGE)
 
-    shift = repository.get_shift(
-        shift_id
-    )
+    shift = repository.get_shift(shift_id, for_update=True)
 
     if shift is None:
         raise AppError(
@@ -964,12 +965,11 @@ def delete_shift(
 def get_assignment(
     db: Session,
     *,
+    actor: User | None = None,
     assignment_id: int,
 ) -> ShiftAssignment:
     assignment = (
-        ShiftRepository(
-            db
-        ).get_assignment(
+        _management_repository(db, actor, PermissionCode.SHIFT_ASSIGNMENTS_VIEW).get_assignment(
             assignment_id
         )
     )
@@ -992,15 +992,14 @@ def get_assignment(
 def list_assignments(
     db: Session,
     *,
+    actor: User | None = None,
     limit: int,
     cursor_id: int | None = None,
     user_id: int | None = None,
     shift_id: int | None = None,
     active: bool | None = None,
 ) -> list[ShiftAssignment]:
-    return ShiftRepository(
-        db
-    ).list_assignments(
+    return _management_repository(db, actor, PermissionCode.SHIFT_ASSIGNMENTS_VIEW).list_assignments(
         limit=limit,
         cursor_id=cursor_id,
         user_id=user_id,
@@ -1021,30 +1020,9 @@ def create_assignment(
     actor: User,
     context: AuditContext,
 ) -> ShiftAssignment:
-    repository = ShiftRepository(
-        db
-    )
+    repository = _management_repository(db, actor, PermissionCode.SHIFT_ASSIGNMENTS_MANAGE)
 
-    user = repository.get_user(
-        payload.user_id
-    )
-
-    if user is None:
-        raise AppError(
-            404,
-            "shift_assignment_user_not_found",
-            "Employee was not found",
-        )
-
-    if not user.is_active:
-        raise AppError(
-            409,
-            "shift_assignment_user_inactive",
-            (
-                "An inactive employee cannot "
-                "receive a new shift assignment"
-            ),
-        )
+    user = repository.get_user(payload.user_id, for_update=True)
 
     shift = _validate_shift_is_available(
         repository.get_shift(
@@ -1074,7 +1052,7 @@ def create_assignment(
             409,
             "shift_assignment_conflict",
             (
-                "This employee already has an "
+                "This operator already has an "
                 "active shift assignment covering "
                 "part or all of this period"
             ),
@@ -1209,14 +1187,10 @@ def update_assignment(
     actor: User,
     context: AuditContext,
 ) -> ShiftAssignment:
-    repository = ShiftRepository(
-        db
-    )
+    repository = _management_repository(db, actor, PermissionCode.SHIFT_ASSIGNMENTS_MANAGE)
 
     assignment = (
-        repository.get_assignment(
-            assignment_id
-        )
+        repository.get_assignment(assignment_id, for_update=True)
     )
 
     if assignment is None:
@@ -1377,7 +1351,7 @@ def update_assignment(
                 409,
                 "shift_assignment_conflict",
                 (
-                    "This employee already has "
+                    "This operator already has "
                     "another active shift assignment "
                     "covering part or all of this "
                     "period"
@@ -1552,7 +1526,7 @@ def delete_assignment(
 ) -> None:
     """Permanently delete a Shift Assignment.
 
-    Admin may permanently delete any assignment, including:
+    A permitted team scheduler can delete an assigned operator’s records, including:
 
     - future assignments
     - assignments that have already started
@@ -1563,14 +1537,10 @@ def delete_assignment(
     the assignment row is removed.
     """
 
-    repository = ShiftRepository(
-        db
-    )
+    repository = _management_repository(db, actor, PermissionCode.SHIFT_ASSIGNMENTS_MANAGE)
 
     assignment = (
-        repository.get_assignment(
-            assignment_id
-        )
+        repository.get_assignment(assignment_id, for_update=True)
     )
 
     if assignment is None:
@@ -1649,12 +1619,11 @@ def delete_assignment(
 def get_override(
     db: Session,
     *,
+    actor: User | None = None,
     override_id: int,
 ) -> ShiftDayOverride:
     override = (
-        ShiftRepository(
-            db
-        ).get_override(
+        _management_repository(db, actor, PermissionCode.SHIFT_OVERRIDES_VIEW).get_override(
             override_id
         )
     )
@@ -1677,6 +1646,7 @@ def get_override(
 def list_overrides(
     db: Session,
     *,
+    actor: User | None = None,
     limit: int,
     cursor_id: int | None = None,
     user_id: int | None = None,
@@ -1697,9 +1667,7 @@ def list_overrides(
             ),
         )
 
-    return ShiftRepository(
-        db
-    ).list_overrides(
+    return _management_repository(db, actor, PermissionCode.SHIFT_OVERRIDES_VIEW).list_overrides(
         limit=limit,
         cursor_id=cursor_id,
         user_id=user_id,
@@ -1720,30 +1688,9 @@ def create_override(
     actor: User,
     context: AuditContext,
 ) -> ShiftDayOverride:
-    repository = ShiftRepository(
-        db
-    )
+    repository = _management_repository(db, actor, PermissionCode.SHIFT_OVERRIDES_MANAGE)
 
-    user = repository.get_user(
-        payload.user_id
-    )
-
-    if user is None:
-        raise AppError(
-            404,
-            "shift_override_user_not_found",
-            "Employee was not found",
-        )
-
-    if not user.is_active:
-        raise AppError(
-            409,
-            "shift_override_user_inactive",
-            (
-                "An inactive employee cannot "
-                "receive a new shift override"
-            ),
-        )
+    user = repository.get_user(payload.user_id, for_update=True)
 
     _validate_override_configuration(
         override_type=(
@@ -1778,7 +1725,7 @@ def create_override(
             409,
             "shift_override_conflict",
             (
-                "This employee already has a "
+                "This operator already has a "
                 "shift override for this date. "
                 "Update the existing override "
                 "instead."
@@ -1855,7 +1802,7 @@ def create_override(
             409,
             "shift_override_conflict",
             (
-                "This employee already has a "
+                "This operator already has a "
                 "shift override for this date"
             ),
         ) from exc
@@ -1878,13 +1825,9 @@ def update_override(
     actor: User,
     context: AuditContext,
 ) -> ShiftDayOverride:
-    repository = ShiftRepository(
-        db
-    )
+    repository = _management_repository(db, actor, PermissionCode.SHIFT_OVERRIDES_MANAGE)
 
-    override = repository.get_override(
-        override_id
-    )
+    override = repository.get_override(override_id, for_update=True)
 
     if override is None:
         raise AppError(
@@ -2043,13 +1986,9 @@ def delete_override(
     actor: User,
     context: AuditContext,
 ) -> None:
-    repository = ShiftRepository(
-        db
-    )
+    repository = _management_repository(db, actor, PermissionCode.SHIFT_OVERRIDES_MANAGE)
 
-    override = repository.get_override(
-        override_id
-    )
+    override = repository.get_override(override_id, for_update=True)
 
     if override is None:
         raise AppError(
@@ -2121,612 +2060,125 @@ def delete_override(
 
 
 def _base_roster_day(
-    *,
-    schedule_date: date,
-    assignment: ShiftAssignment | None,
-    override: ShiftDayOverride | None,
+    *, schedule_date: date, assignment: ShiftAssignment | None,
+    override: ShiftDayOverride | None, today: date | None = None,
 ) -> ShiftRosterDay:
-    """Calculate On/Off before approved Leave is applied."""
-
-    # ============================================================
-    # Day Override
-    # ============================================================
-
+    """Apply overrides before recurring workdays. Keep historical shift names."""
+    shift = None
     if override is not None:
-        override_type = (
-            ShiftOverrideType(
-                override.override_type
-            )
-        )
+        if override.override_type in (ShiftOverrideType.ON, ShiftOverrideType.SHIFT_CHANGE):
+            shift = override.shift
+    elif assignment is not None and _assignment_weekday_enabled(assignment, schedule_date):
+        shift = assignment.shift
 
-        if (
-            override_type
-            == ShiftOverrideType.OFF
-        ):
-            return ShiftRosterDay(
-                date=schedule_date,
-                weekday=(
-                    schedule_date
-                    .strftime("%A")
-                    .lower()
-                ),
-                status=(
-                    ShiftRosterStatus.OFF
-                ),
-                display="Off",
-                shift_id=None,
-                shift_name=None,
-                start_time=None,
-                end_time=None,
-                assignment_id=(
-                    assignment.id
-                    if assignment is not None
-                    else None
-                ),
-                override_id=override.id,
-                leave_request_id=None,
-                leave_type=None,
-                attendance_status=None,
-                first_check_in_at=None,
-                last_check_out_at=None,
-            )
-
-        shift = override.shift
-
-        return ShiftRosterDay(
-            date=schedule_date,
-            weekday=(
-                schedule_date
-                .strftime("%A")
-                .lower()
-            ),
-            status=(
-                ShiftRosterStatus.ON
-            ),
-            display="On",
-            shift_id=(
-                override.shift_id
-            ),
-            shift_name=(
-                shift.name
-                if shift is not None
-                else None
-            ),
-            start_time=(
-                shift.start_time
-                if shift is not None
-                else None
-            ),
-            end_time=(
-                shift.end_time
-                if shift is not None
-                else None
-            ),
-            assignment_id=(
-                assignment.id
-                if assignment is not None
-                else None
-            ),
-            override_id=override.id,
-            leave_request_id=None,
-            leave_type=None,
-            attendance_status=None,
-            first_check_in_at=None,
-            last_check_out_at=None,
-        )
-
-    # ============================================================
-    # No Assignment
-    # ============================================================
-
-    if assignment is None:
-        return ShiftRosterDay(
-            date=schedule_date,
-            weekday=(
-                schedule_date
-                .strftime("%A")
-                .lower()
-            ),
-            status=(
-                ShiftRosterStatus.OFF
-            ),
-            display="Off",
-            shift_id=None,
-            shift_name=None,
-            start_time=None,
-            end_time=None,
-            assignment_id=None,
-            override_id=None,
-            leave_request_id=None,
-            leave_type=None,
-            attendance_status=None,
-            first_check_in_at=None,
-            last_check_out_at=None,
-        )
-
-    # ============================================================
-    # Assignment Weekday Off
-    # ============================================================
-
-    if not _assignment_weekday_enabled(
-        assignment,
-        schedule_date,
-    ):
-        return ShiftRosterDay(
-            date=schedule_date,
-            weekday=(
-                schedule_date
-                .strftime("%A")
-                .lower()
-            ),
-            status=(
-                ShiftRosterStatus.OFF
-            ),
-            display="Off",
-            shift_id=None,
-            shift_name=None,
-            start_time=None,
-            end_time=None,
-            assignment_id=assignment.id,
-            override_id=None,
-            leave_request_id=None,
-            leave_type=None,
-            attendance_status=None,
-            first_check_in_at=None,
-            last_check_out_at=None,
-        )
-
-    # ============================================================
-    # Normal On Day
-    # ============================================================
-
-    shift = assignment.shift
+    if shift is not None and schedule_date >= (today or _business_today()):
+        if not shift.is_active or shift.start_time == shift.end_time:
+            shift = None
 
     return ShiftRosterDay(
         date=schedule_date,
-        weekday=(
-            schedule_date
-            .strftime("%A")
-            .lower()
-        ),
-        status=(
-            ShiftRosterStatus.ON
-        ),
-        display="On",
-        shift_id=(
-            assignment.shift_id
-        ),
-        shift_name=(
-            shift.name
-            if shift is not None
-            else None
-        ),
-        start_time=(
-            shift.start_time
-            if shift is not None
-            else None
-        ),
-        end_time=(
-            shift.end_time
-            if shift is not None
-            else None
-        ),
-        assignment_id=(
-            assignment.id
-        ),
-        override_id=None,
-        leave_request_id=None,
-        leave_type=None,
-        attendance_status=None,
-        first_check_in_at=None,
-        last_check_out_at=None,
+        weekday=schedule_date.strftime("%A").lower(),
+        status=ShiftRosterStatus.ON if shift else ShiftRosterStatus.OFF,
+        display="On" if shift else "Off",
+        shift_id=shift.id if shift else None,
+        shift_name=shift.name if shift else None,
+        start_time=shift.start_time if shift else None,
+        end_time=shift.end_time if shift else None,
+        assignment_id=assignment.id if assignment else None,
+        override_id=override.id if override else None,
     )
-
-
-# ============================================================
-# Weekly Roster
-# ============================================================
 
 
 def get_weekly_roster(
-    db: Session,
-    *,
-    week_start: date,
+    db: Session, *, week_start: date, actor: User | None = None,
 ) -> ShiftRosterResponse:
-    """Return Monday-Sunday weekly operator roster.
-
-    The supplied date may be any date within the desired week.
-
-    The backend normalizes it to Monday.
-
-    Example:
-
-        supplied:
-            Thursday 27 Aug 2026
-
-        returned week:
-            Monday 24 Aug
-            through
-            Sunday 30 Aug
+    """Management roster, including operators who still need assignments."""
+    repository = _management_repository(db, actor, PermissionCode.SHIFT_ROSTER_VIEW)
+    assert actor is not None
+    show_leave = actor.role == UserRole.ADMIN.value or PermissionRepository(db).role_has_permission(
+        role=actor.role, permission_code=PermissionCode.LEAVE_VIEW.value,
+    )
+    return _weekly_roster(db, repository, week_start, show_leave=show_leave)
 
 
-    Final status priority:
-
-        1. Approved Leave
-        2. Day Override
-        3. Normal Assignment
-        4. Off
-    """
-
-    repository = ShiftRepository(
-        db
+def get_personal_weekly_roster(
+    db: Session, *, actor: User, week_start: date | None = None,
+) -> ShiftRosterResponse:
+    """Only the signed-in operator. No caller-supplied target ID is accepted."""
+    if actor is None or not actor.is_active or actor.id is None or actor.role != UserRole.OPERATOR.value:
+        raise AppError(403, "insufficient_permissions", "An active operator account is required")
+    return _weekly_roster(
+        db, ShiftRepository(db, actor=actor), week_start or _business_today(), show_leave=True,
     )
 
-    leave_repository = (
-        LeaveRequestRepository(
-            db
+
+def _weekly_roster(
+    db: Session, repository: ShiftRepository, anchor: date, *, show_leave: bool,
+) -> ShiftRosterResponse:
+    """Build one Monday-Sunday week using bulk reads for the visible operators."""
+    monday = anchor - timedelta(days=anchor.weekday())
+    try:
+        sunday = monday + timedelta(days=6)
+    except OverflowError as exc:
+        raise AppError(422, "invalid_roster_week", "Week is outside the supported date range") from exc
+    users = repository.list_active_users()
+    if not users:
+        return ShiftRosterResponse(week_start=monday, week_end=sunday, operators=[])
+
+    ids = [user.id for user in users]
+    assignments: dict[int, list[ShiftAssignment]] = {}
+    for row in repository.list_assignments_between(
+        start_date=monday, end_date=sunday, user_ids=ids,
+    ):
+        assignments.setdefault(row.user_id, []).append(row)
+    overrides = {
+        (row.user_id, row.override_date): row
+        for row in repository.list_overrides_between(
+            start_date=monday, end_date=sunday, user_ids=ids,
         )
-    )
-
-    # ------------------------------------------------------------
-    # Always normalize to Monday.
-    # ------------------------------------------------------------
-
-    normalized_week_start = (
-        week_start
-        - timedelta(
-            days=week_start.weekday()
-        )
-    )
-
-    week_end = (
-        normalized_week_start
-        + timedelta(days=6)
-    )
-
-    # ============================================================
-    # Load Shift Assignments
-    # ============================================================
-
-    assignments = (
-        repository
-        .list_assignments_between(
-            start_date=(
-                normalized_week_start
-            ),
-            end_date=week_end,
-        )
-    )
-
-    # ============================================================
-    # Load Day Overrides
-    # ============================================================
-
-    overrides = (
-        repository
-        .list_overrides_between(
-            start_date=(
-                normalized_week_start
-            ),
-            end_date=week_end,
-        )
-    )
-
-    # ------------------------------------------------------------
-    # Roster membership comes from Shift Management.
-    #
-    # Any active user who has:
-    #
-    # - an assignment intersecting the week, OR
-    # - a day override during the week
-    #
-    # is included.
-    #
-    # We do NOT use:
-    #
-    #     User.role == "operator"
-    #
-    # because role is backend authorization, not the employee's job
-    # title.
-    # ------------------------------------------------------------
-
-    roster_user_ids = {
-        assignment.user_id
-        for assignment
-        in assignments
     }
 
-    roster_user_ids.update(
-        override.user_id
-        for override
-        in overrides
+    # Use the actual approved dates. Leave periods can contain gaps.
+    columns = [LeaveRequest.user_id, LeaveRequestDate.leave_date]
+    if show_leave:
+        columns.extend([LeaveRequest.id, LeaveRequest.leave_type])
+    stmt = (
+        select(*columns)
+        .join(LeaveRequestDate, LeaveRequestDate.leave_request_id == LeaveRequest.id)
+        .where(
+            LeaveRequest.user_id.in_(ids),
+            LeaveRequest.status == LeaveRequestStatus.APPROVED.value,
+            LeaveRequestDate.leave_date.between(monday, sunday),
+        )
+        .order_by(LeaveRequest.id)
     )
+    leaves: dict[tuple[int, date], tuple[int | None, LeaveType | None]] = {}
+    for entry in db.execute(stmt):
+        details = (entry.id, LeaveType(entry.leave_type)) if show_leave else (None, None)
+        leaves.setdefault((entry.user_id, entry.leave_date), details)
 
-    if not roster_user_ids:
-        return ShiftRosterResponse(
-            week_start=(
-                normalized_week_start
-            ),
-            week_end=week_end,
-            operators=[],
-        )
-
-    users = (
-        repository.list_users_by_ids(
-            sorted(
-                roster_user_ids
-            )
-        )
-    )
-
-    # Only currently active users should appear in the current
-    # management roster.
-    users = [
-        user
-        for user in users
-        if user.is_active
-    ]
-
-    active_user_ids = {
-        user.id
-        for user in users
-    }
-
-    # ============================================================
-    # Group Assignments By User
-    # ============================================================
-
-    assignments_by_user: dict[
-        int,
-        list[ShiftAssignment],
-    ] = {}
-
-    for assignment in assignments:
-        if (
-            assignment.user_id
-            not in active_user_ids
-        ):
-            continue
-
-        assignments_by_user.setdefault(
-            assignment.user_id,
-            [],
-        ).append(
-            assignment
-        )
-
-    # ============================================================
-    # Group Overrides By User + Date
-    # ============================================================
-
-    overrides_by_key: dict[
-        tuple[int, date],
-        ShiftDayOverride,
-    ] = {}
-
-    for override in overrides:
-        if (
-            override.user_id
-            not in active_user_ids
-        ):
-            continue
-
-        overrides_by_key[
-            (
-                override.user_id,
-                override.override_date,
-            )
-        ] = override
-
-    # ============================================================
-    # Approved Leave
-    #
-    # Source of truth:
-    #
-    #     leave_request_dates
-    #
-    # Repository method already filters to approved requests.
-    # ============================================================
-
-    approved_leave_rows = (
-        leave_repository
-        .list_approved_dates_between(
-            start_date=(
-                normalized_week_start
-            ),
-            end_date=week_end,
-        )
-    )
-
-    leave_by_key: dict[
-        tuple[int, date],
-        object,
-    ] = {}
-
-    for (
-        leave_request,
-        leave_date_row,
-    ) in approved_leave_rows:
-        if (
-            leave_request.user_id
-            not in active_user_ids
-        ):
-            continue
-
-        key = (
-            leave_request.user_id,
-            leave_date_row.leave_date,
-        )
-
-        # --------------------------------------------------------
-        # Normal application validation prevents multiple approved
-        # leaves for one employee/date.
-        #
-        # setdefault gives defensive protection against malformed
-        # legacy/manual database data.
-        # --------------------------------------------------------
-
-        leave_by_key.setdefault(
-            key,
-            leave_request,
-        )
-
-    # ============================================================
-    # Build Monday-Sunday
-    # ============================================================
-
-    week_dates = [
-        normalized_week_start
-        + timedelta(days=offset)
-        for offset in range(7)
-    ]
-
-    roster_operators: list[
-        ShiftRosterOperator
-    ] = []
-
+    today = _business_today()
+    dates = [monday + timedelta(days=offset) for offset in range(7)]
+    operators = []
     for user in users:
-        user_assignments = (
-            assignments_by_user.get(
-                user.id,
-                [],
+        days = []
+        recurring = assignments.get(user.id, [])
+        for day in dates:
+            key = (user.id, day)
+            item = _base_roster_day(
+                schedule_date=day, assignment=_find_assignment_for_date(recurring, day),
+                override=overrides.get(key), today=today,
             )
-        )
-
-        roster_days: list[
-            ShiftRosterDay
-        ] = []
-
-        for schedule_date in week_dates:
-            assignment = (
-                _find_assignment_for_date(
-                    user_assignments,
-                    schedule_date,
-                )
-            )
-
-            override = (
-                overrides_by_key.get(
-                    (
-                        user.id,
-                        schedule_date,
-                    )
-                )
-            )
-
-            # ----------------------------------------------------
-            # Calculate underlying Shift/Override schedule first.
-            #
-            # This lets a Leave cell still retain the normal
-            # shift information, which is useful when Admin taps:
-            #
-            #     A/L
-            #
-            # and wants to see:
-            #
-            #     Normal Shift:
-            #     Day Shift 08:00 - 17:00
-            # ----------------------------------------------------
-
-            roster_day = (
-                _base_roster_day(
-                    schedule_date=(
-                        schedule_date
-                    ),
-                    assignment=assignment,
-                    override=override,
-                )
-            )
-
-            # ====================================================
-            # Approved Leave Has Highest Display Priority
-            # ====================================================
-
-            leave_request = (
-                leave_by_key.get(
-                    (
-                        user.id,
-                        schedule_date,
-                    )
-                )
-            )
-
-            if leave_request is not None:
-                roster_day.status = (
-                    ShiftRosterStatus.LEAVE
-                )
-
-                roster_day.display = (
-                    _leave_display(
-                        leave_request.leave_type
-                    )
-                )
-
-                roster_day.leave_request_id = (
-                    leave_request.id
-                )
-
-                # ShiftRosterDay.leave_type expects the LeaveType enum.
-                #
-                # LeaveRequest stores the database value as a string.
-                # Assigning that raw string after the Pydantic model has
-                # already been created bypasses validation and causes
-                # Pydantic serializer warnings.
-                #
-                # Convert it explicitly to LeaveType so response
-                # serialization remains type-safe.
-                roster_day.leave_type = LeaveType(
-                    _plain_enum_value(
-                        leave_request.leave_type
-                    )
-                )
-
-            roster_days.append(
-                roster_day
-            )
-
-        roster_operators.append(
-            ShiftRosterOperator(
-                user_id=user.id,
-                employee_no=(
-                    user.employee_no
-                ),
-                username=(
-                    user.username
-                ),
-                full_name=(
-                    _safe_user_name(
-                        user
-                    )
-                ),
-                department=(
-                    user.department
-                ),
-                position=(
-                    user.position
-                ),
-                days=roster_days,
-            )
-        )
-
-    # ------------------------------------------------------------
-    # Stable alphabetic order for the Admin weekly table.
-    # ------------------------------------------------------------
-
-    roster_operators.sort(
-        key=lambda operator: (
-            operator.full_name.lower(),
-            operator.employee_no.lower(),
-            operator.user_id,
-        )
-    )
-
-    return ShiftRosterResponse(
-        week_start=(
-            normalized_week_start
-        ),
-        week_end=week_end,
-        operators=(
-            roster_operators
-        ),
-    )
+            if key in leaves:
+                # Preserve the underlying scheduled times for the existing detail view.
+                item.leave_request_id, item.leave_type = leaves[key]
+                item.status = ShiftRosterStatus.LEAVE
+                item.display = _leave_display(item.leave_type) if item.leave_type else "Leave"
+            days.append(item)
+        operators.append(ShiftRosterOperator(
+            user_id=user.id, employee_no=user.employee_no, username=user.username,
+            full_name=_safe_user_name(user), department=user.department,
+            position=user.position, days=days,
+        ))
+    operators.sort(key=lambda op: (op.full_name.casefold(), op.employee_no.casefold(), op.user_id))
+    return ShiftRosterResponse(week_start=monday, week_end=sunday, operators=operators)

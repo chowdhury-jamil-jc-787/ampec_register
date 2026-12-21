@@ -47,93 +47,98 @@ def haversine_distance_meters(
     )
 
 
+def _valid_coordinates(latitude: float | None, longitude: float | None) -> bool:
+    """Validate the configured site and the reported GPS fix identically."""
+    return (
+        latitude is not None
+        and longitude is not None
+        and math.isfinite(latitude)
+        and math.isfinite(longitude)
+        and -90 <= latitude <= 90
+        and -180 <= longitude <= 180
+    )
+
+
+def _metres(value: float) -> str:
+    """Display whole metres without losing fractional limits."""
+    return f"{str(value).removesuffix('.0')}m"
+
+
 def verify_location(
     latitude: float,
     longitude: float,
     accuracy: float | None,
 ) -> GeofenceResult:
-
-    # Preserve explicitly disabled geofence behaviour.
+    """Check the submitted fix against separate accuracy and distance limits."""
     if not settings.geofence_enabled:
-        return GeofenceResult(
-            allowed=True,
-            distance_meters=0.0,
-        )
+        return GeofenceResult(allowed=True, distance_meters=0.0)
 
-    # Verify that the office location is configured.
+    site_latitude = settings.ampec_latitude
+    site_longitude = settings.ampec_longitude
+    radius = settings.geofence_radius_meters
+    max_accuracy = settings.max_gps_accuracy_meters
+
+    # Reject invalid site settings before calculating a distance.
     if (
-        settings.ampec_latitude is None
-        or settings.ampec_longitude is None
+        site_latitude is None
+        or site_longitude is None
+        or not _valid_coordinates(site_latitude, site_longitude)
+        or not math.isfinite(radius)
+        or radius <= 0
+        or (
+            max_accuracy is not None
+            and (not math.isfinite(max_accuracy) or max_accuracy <= 0)
+        )
     ):
         raise AppError(
             503,
             "geofence_not_configured",
-            "Site geofence is not configured",
+            "Site geofence is not configured.",
         )
 
-    # Reject missing, invalid or non-finite GPS coordinates.
-    if (
-        latitude is None
-        or longitude is None
-        or not math.isfinite(latitude)
-        or not math.isfinite(longitude)
-        or not -90 <= latitude <= 90
-        or not -180 <= longitude <= 180
-    ):
+    if not _valid_coordinates(latitude, longitude):
         raise AppError(
             422,
             "invalid_location",
-            "Valid GPS latitude and longitude are required",
+            "A valid GPS location is required.",
         )
 
-    max_accuracy = settings.max_gps_accuracy_meters
-
-    # Reject invalid GPS accuracy values.
-    if accuracy is not None and (
-        not math.isfinite(accuracy)
-        or accuracy < 0
-    ):
+    if accuracy is not None and (not math.isfinite(accuracy) or accuracy < 0):
         raise AppError(
             422,
             "gps_accuracy_too_low",
-            "GPS accuracy must be a valid non-negative number",
+            "Invalid GPS accuracy.",
         )
 
-    # Reject missing or insufficient GPS accuracy.
-    if max_accuracy is not None and (
-        accuracy is None
-        or accuracy > max_accuracy
-    ):
+    # A missing accuracy is permitted only when this check is disabled.
+    if max_accuracy is not None and (accuracy is None or accuracy > max_accuracy):
         raise AppError(
             422,
             "gps_accuracy_too_low",
-            f"Location accuracy must be {max_accuracy:.0f} metres or better",
+            f"Location accuracy must be within {_metres(max_accuracy)}.",
             {
                 "accuracy_meters": accuracy,
+                "max_accuracy_meters": max_accuracy,
             },
         )
 
-    # Calculate the actual distance from the configured office location.
     distance = haversine_distance_meters(
         latitude,
         longitude,
-        settings.ampec_latitude,
-        settings.ampec_longitude,
+        site_latitude,
+        site_longitude,
     )
 
-    # Enforce the configured radius before rounding the distance.
-    if distance > settings.geofence_radius_meters:
+    # Compare the complete distance. Only the display value is rounded.
+    if distance > radius:
         raise AppError(
             403,
             "outside_geofence",
-            "You must be on-site to perform this action",
+            f"You must be within {_metres(radius)} of the workplace.",
             {
                 "distance_meters": round(distance, 2),
-                "allowed_radius_meters": settings.geofence_radius_meters,
+                "allowed_radius_meters": radius,
             },
         )
 
-    return GeofenceResult(
-        allowed=True,
-        distance_meters=distance,
-    )
+    return GeofenceResult(allowed=True, distance_meters=distance)

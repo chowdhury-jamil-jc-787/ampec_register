@@ -6,12 +6,15 @@ from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import AwareDatetime, Field
-from sqlalchemy import or_, select
+from sqlalchemy import and_, func, or_, select
+from sqlalchemy.orm import joinedload, raiseload
 
 from app.api.deps import DBSession, PageLimit, require_permission
 from app.core.config import settings
 from app.domain.enums import AttendanceStatus, GuestStatus, PermissionCode, UserRole
-from app.domain.leave_enums import LeaveType
+from app.domain.leave_enums import LeaveRequestStatus, LeaveType
+from app.models.leave_request import LeaveRequest
+from app.models.leave_request_date import LeaveRequestDate
 from app.models.user import User
 from app.repositories.attendance import AttendanceRepository
 from app.repositories.guests import GuestRepository
@@ -124,41 +127,74 @@ def _dashboard_duration_seconds(
     return 0
 
 
+def _can_view_leave(db: DBSession, actor: User) -> bool:
+    return actor.role == UserRole.ADMIN.value or PermissionRepository(db).role_has_permission(
+        role=actor.role, permission_code=PermissionCode.LEAVE_VIEW.value,
+    )
+
+
+def _approved_leave_dates(
+    db: DBSession, *, actor: User, start_date: date, end_date: date,
+) -> list[tuple[LeaveRequest, LeaveRequestDate]]:
+    """Use individual approved dates and apply visibility before loading rows."""
+    stmt = (
+        select(LeaveRequest, LeaveRequestDate)
+        .join(LeaveRequestDate, LeaveRequestDate.leave_request_id == LeaveRequest.id)
+        .options(raiseload("*"), joinedload(LeaveRequest.applicant))
+        .where(
+            LeaveRequest.status == LeaveRequestStatus.APPROVED.value,
+            LeaveRequestDate.leave_date.between(start_date, end_date),
+        )
+        .order_by(
+            LeaveRequestDate.leave_date, LeaveRequest.user_id,
+            LeaveRequest.id, LeaveRequestDate.id,
+        )
+    )
+    if actor.role == UserRole.OPERATOR.value:
+        # A calendar grant gives an operator access to personal leave only.
+        stmt = stmt.where(LeaveRequest.user_id == actor.id)
+    elif actor.role != UserRole.ADMIN.value:
+        stmt = stmt.where(LeaveRequest.user_id.in_(
+            UserRepository(db).active_operator_ids_query(actor=actor)
+        ))
+    return [(request, day) for request, day in db.execute(stmt)]
+
+
+def _pending_leave_count(db: DBSession, actor: User) -> int:
+    if actor.role == UserRole.ADMIN.value:
+        return LeaveRequestRepository(db).count_pending_for_admin()
+    stmt = select(func.count(LeaveRequest.id)).where(
+        LeaveRequest.status == LeaveRequestStatus.PENDING.value,
+        LeaveRequest.user_id.in_(UserRepository(db).active_operator_ids_query(actor=actor)),
+    )
+    return int(db.scalar(stmt) or 0)
+
+
 @router.get("/dashboard", response_model=AdminDashboardResponse)
-def admin_dashboard(_: DashboardViewUser, db: DBSession) -> AdminDashboardResponse:
-    """Return administrator dashboard KPIs, attendance and approved leave."""
+def admin_dashboard(actor: DashboardViewUser, db: DBSession) -> AdminDashboardResponse:
+    """Return attendance and leave visible to the signed-in manager."""
     server_now = datetime.now(timezone.utc)
     business_date = _dashboard_business_date(server_now)
     business_start_at, business_end_at = _dashboard_business_range_utc(business_date)
 
-    attendance_repository = AttendanceRepository(db)
+    attendance_repository = AttendanceRepository(db, actor=actor)
     guest_repository = GuestRepository(db)
-    leave_repository = LeaveRequestRepository(db)
 
-    total_clock_in_today = attendance_repository.count_clock_ins_on_business_day(
-        business_date=business_date,
-    )
     total_clock_out_today = attendance_repository.count_clock_outs_on_business_day(
         business_date=business_date,
     )
     guests_today = guest_repository.count_checked_in_between(
         start_at=business_start_at, end_at=business_end_at,
     )
-    leave_today = leave_repository.count_approved_users_on_date(
-        leave_date=business_date,
-    )
-    pending_leave_requests = leave_repository.count_pending_for_admin()
+    can_view_leave = _can_view_leave(db, actor)
+    pending_leave_requests = _pending_leave_count(db, actor) if can_view_leave else 0
     attendance_rows = attendance_repository.list_sessions_clocked_in_on_business_day(
         business_date=business_date,
     )
 
-    attendance_user_ids = sorted({attendance.user_id for attendance in attendance_rows})
-    attendance_users: list[User] = []
-    if attendance_user_ids:
-        attendance_users = list(
-            db.scalars(select(User).where(User.id.in_(attendance_user_ids))).all()
-        )
-
+    attendance_users = UserRepository(db).list_active_operators_by_ids(
+        actor=actor, user_ids=[row.user_id for row in attendance_rows],
+    )
     attendance_user_by_id = {user.id: user for user in attendance_users}
     today_attendance: list[AdminDashboardAttendanceSession] = []
 
@@ -198,13 +234,13 @@ def admin_dashboard(_: DashboardViewUser, db: DBSession) -> AdminDashboardRespon
 
     today_attendance.sort(key=lambda item: (item.check_in_at, item.attendance_id))
 
-    approved_leave_rows = leave_repository.list_approved_on_date(
-        leave_date=business_date,
-    )
+    approved_leave_rows = _approved_leave_dates(
+        db, actor=actor, start_date=business_date, end_date=business_date,
+    ) if can_view_leave else []
     leave_today_users: list[AdminDashboardLeaveToday] = []
     leave_user_ids_seen: set[int] = set()
 
-    for leave_request in approved_leave_rows:
+    for leave_request, _ in approved_leave_rows:
         if leave_request.user_id in leave_user_ids_seen:
             continue
         applicant = leave_request.applicant
@@ -240,10 +276,10 @@ def admin_dashboard(_: DashboardViewUser, db: DBSession) -> AdminDashboardRespon
     return AdminDashboardResponse(
         business_date=business_date,
         server_now=server_now,
-        total_clock_in_today=total_clock_in_today,
+        total_clock_in_today=len(today_attendance),
         total_clock_out_today=total_clock_out_today,
         guests_today=guests_today,
-        leave_today=leave_today,
+        leave_today=len(leave_today_users),
         pending_leave_requests=pending_leave_requests,
         today_attendance=today_attendance,
         leave_today_users=leave_today_users,
@@ -252,7 +288,7 @@ def admin_dashboard(_: DashboardViewUser, db: DBSession) -> AdminDashboardRespon
 
 @router.get("/leave-calendar", response_model=AdminLeaveCalendarResponse)
 def admin_leave_calendar(
-    _: LeaveCalendarViewUser,
+    actor: LeaveCalendarViewUser,
     db: DBSession,
     start_date: Annotated[date, Query(description="Inclusive first date of the Leave Calendar range.")],
     end_date: Annotated[date, Query(description="Inclusive final date of the Leave Calendar range.")],
@@ -269,7 +305,8 @@ def admin_leave_calendar(
             detail="Leave calendar range cannot exceed 366 days",
         )
 
-    calendar_rows = LeaveRequestRepository(db).list_approved_dates_between(
+    calendar_rows = _approved_leave_dates(
+        db, actor=actor,
         start_date=start_date, end_date=end_date,
     )
     calendar_items: list[AdminLeaveCalendarItem] = []
@@ -361,7 +398,7 @@ def list_users(
 
 @router.get("/attendance", response_model=CursorPage[AttendancePublic])
 def list_attendance(
-    _: AttendanceViewUser,
+    actor: AttendanceViewUser,
     db: DBSession,
     limit: PageLimit,
     cursor: Annotated[str | None, Query()] = None,
@@ -381,7 +418,7 @@ def list_attendance(
                 detail="Attendance date range cannot exceed 366 days",
             )
 
-    rows = AttendanceRepository(db).list_all(
+    rows = AttendanceRepository(db, actor=actor).list_all(
         cursor_id=decode_cursor(cursor),
         limit=limit + 1,
         status=status.value if status else None,
@@ -480,20 +517,9 @@ def admin_weekly_attendance_report(
         remark.user_id: remark for remark in manual_remarks
     }
 
-    # Preserve the existing permission policy for detailed leave information.
-    can_view_leave = (
-        actor.role == UserRole.ADMIN.value
-        or PermissionRepository(db).role_has_permission(
-            role=actor.role,
-            permission_code=PermissionCode.LEAVE_VIEW.value,
-        )
-    )
-
-    # Retrieve approved leave using actual stored leave dates.
-    # Pending, rejected and cancelled requests are excluded by the repository.
-    leave_rows = LeaveRequestRepository(db).list_approved_dates_between(
-        start_date=first_day,
-        end_date=first_day + timedelta(days=6),
+    can_view_leave = _can_view_leave(db, actor)
+    leave_rows = _approved_leave_dates(
+        db, actor=actor, start_date=first_day, end_date=all_dates[-1],
     )
     leaves_by_user: dict[int, dict[str, list[AdminWeeklyAttendanceLeave]]] = {}
 
@@ -509,19 +535,19 @@ def admin_weekly_attendance_report(
             )
         )
 
-    # Include inactive employees with relevant historical attendance or leave.
-    relevant_ids = {row.user_id for row in sessions}
-    relevant_ids.update(remark_by_user)
-    relevant_ids.update(leaves_by_user)
-
-    # Exclude administrator accounts from payroll reports.
-    users_stmt = select(User).where(
-        User.role != UserRole.ADMIN.value,
-        or_(
-            User.is_active.is_(True),
-            User.id.in_(relevant_ids),
-        ),
-    )
+    active_ids = UserRepository(db).active_operator_ids_query(actor=actor)
+    visible = User.id.in_(active_ids)
+    if actor.role == UserRole.ADMIN.value:
+        # Preserve historical payroll data, including staff who have left.
+        relevant_ids = {row.user_id for row in sessions}
+        relevant_ids.update(remark_by_user)
+        relevant_ids.update(leaves_by_user)
+        if relevant_ids:
+            visible = or_(visible, and_(
+                User.role.in_((UserRole.OPERATOR.value, UserRole.EMPLOYEE.value)),
+                User.id.in_(relevant_ids),
+            ))
+    users_stmt = select(User).where(visible)
     users = list(db.scalars(users_stmt))
     users.sort(
         key=lambda person: (

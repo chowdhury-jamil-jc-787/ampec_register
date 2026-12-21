@@ -81,16 +81,28 @@ class Settings(BaseSettings):
 
     # Maximum distance from the designated office location.
     geofence_radius_meters: float = Field(
-        default=15.0,
+        default=30.0,
         gt=0,
         le=5000,
     )
 
     # Maximum acceptable GPS uncertainty reported by the device.
     max_gps_accuracy_meters: float | None = Field(
-        default=15.0,
+        default=30.0,
         gt=0,
         le=5000,
+    )
+
+    # ============================================================
+    # Operator attendance
+    # ============================================================
+
+    # Set EARLY_CLOCK_IN_MINUTES=0 to open clock-in at the shift start.
+    # Keep the window shorter than one day for the daily roster lookup.
+    early_clock_in_minutes: int = Field(
+        default=15,
+        ge=0,
+        lt=24 * 60,
     )
 
     # ============================================================
@@ -254,6 +266,7 @@ class Settings(BaseSettings):
             "app_env": self.app_env,
             "api_v1_prefix": self.api_v1_prefix,
             "business_timezone": self.business_timezone,
+            "early_clock_in_minutes": self.early_clock_in_minutes,
             "geofence_enabled": self.geofence_enabled,
             "geofence_radius_meters": self.geofence_radius_meters,
             "max_gps_accuracy_meters": self.max_gps_accuracy_meters,
