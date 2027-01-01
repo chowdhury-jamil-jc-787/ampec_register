@@ -245,7 +245,10 @@ def _require_scheduled_shift(db: Session, user_id: int, now: datetime) -> _Shift
     instant = _as_utc_aware(now)
     tz = _business_timezone()
     today = instant.astimezone(tz).date()
-    first = today - timedelta(days=1)
+    # An overnight shift can start two dates ago if its grace period
+    # crosses a second midnight. Only widen the lookup when necessary.
+    grace = timedelta(minutes=settings.late_clock_in_minutes)
+    first = (instant - grace).astimezone(tz).date() - timedelta(days=1)
     last = (instant + _early_clock_in_window()).astimezone(tz).date()
 
     # Bound the work to the operator and nearby roster dates. Current
@@ -287,6 +290,7 @@ def _require_scheduled_shift(db: Session, user_id: int, now: datetime) -> _Shift
     ))
 
     eligible: list[_ShiftWindow] = []
+    late_window: _ShiftWindow | None = None
     today_window = None
     for offset in range((last - first).days + 1):
         day = first + timedelta(days=offset)
@@ -316,12 +320,22 @@ def _require_scheduled_shift(db: Session, user_id: int, now: datetime) -> _Shift
             today_window = window
         if window.opens_utc <= instant < window.end_utc:
             eligible.append(window)
+        elif (
+            grace > timedelta(0)
+            and window.end_utc <= instant <= window.end_utc + grace
+            and (late_window is None or window.end_utc > late_window.end_utc)
+        ):
+            late_window = window
 
     if eligible:
         # Prefer a shift already in progress over the next early-entry window.
         return max(eligible, key=lambda w: (w.start_utc <= instant, w.start_utc))
     if today in leave_dates:
         raise AppError(403, "approved_leave", "You are on approved leave today.")
+    # An existing on-time or early match always beats a previous shift's grace.
+    # Return the original window so the audit log keeps the real scheduled end.
+    if late_window is not None:
+        return late_window
     if today_window is None:
         raise AppError(403, "no_scheduled_shift", "No shift is scheduled for you today.")
     if instant < today_window.opens_utc:
@@ -1029,8 +1043,8 @@ def check_in(
 ) -> tuple[Attendance, GeofenceResult]:
     """Clock an active operator in during a valid roster window.
 
-    Clock-in opens within the configured early window and closes at the
-    scheduled finish. Duplicate prevention, rollover, session creation
+    Clock-in uses the configured early window and post-shift grace period.
+    Duplicate prevention, rollover, session creation
     and the audit event use the same transaction."""
 
     geofence = _verify_attendance_location(location)

@@ -67,21 +67,22 @@ class Settings(BaseSettings):
 
     geofence_enabled: bool = True
 
+    # Estimated from the marked site map. Set verified coordinates in .env.
     ampec_latitude: float | None = Field(
-        default=-33.844364166259766,
+        default=-33.844498,
         ge=-90,
         le=90,
     )
 
     ampec_longitude: float | None = Field(
-        default=151.04302978515625,
+        default=151.043185,
         ge=-180,
         le=180,
     )
 
     # Maximum distance from the designated office location.
     geofence_radius_meters: float = Field(
-        default=30.0,
+        default=25.0,
         gt=0,
         le=5000,
     )
@@ -104,6 +105,10 @@ class Settings(BaseSettings):
         ge=0,
         lt=24 * 60,
     )
+
+    # Set LATE_CLOCK_IN_MINUTES=0 to close clock-in at the scheduled finish.
+    # This only extends eligibility, never the roster or paid shift duration.
+    late_clock_in_minutes: int = Field(default=15, ge=0, lt=24 * 60)
 
     # ============================================================
     # Business Timezone / HTTP / Proxy
@@ -267,6 +272,7 @@ class Settings(BaseSettings):
             "api_v1_prefix": self.api_v1_prefix,
             "business_timezone": self.business_timezone,
             "early_clock_in_minutes": self.early_clock_in_minutes,
+            "late_clock_in_minutes": self.late_clock_in_minutes,
             "geofence_enabled": self.geofence_enabled,
             "geofence_radius_meters": self.geofence_radius_meters,
             "max_gps_accuracy_meters": self.max_gps_accuracy_meters,

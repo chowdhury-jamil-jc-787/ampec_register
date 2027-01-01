@@ -125,7 +125,11 @@ def denied(db, code, **kw):
         ("05:59:59", None),
         ("06:00", None),
         ("13:59:59", None),
-        ("14:00", "shift_ended"),
+        ("14:00", None),
+        ("14:10", None),
+        ("14:15:00", None),
+        ("14:15:00.000001", "shift_ended"),
+        ("14:16", "shift_ended"),
         ("15:15", "shift_ended"),
     ],
 )
@@ -349,3 +353,89 @@ def test_status_endpoint_overnight(env, monkeypatch, start, end, day_shift, at, 
         assert status["checked_in"] and status["active_attendance"]["id"] == r.json()["attendance"]["id"]
         assert punch("check-out").status_code == 200
         assert get_status() == {"checked_in": False, "active_attendance": None}
+
+
+@pytest.mark.parametrize(
+    "late,at,allowed",
+    [(0, "16:59:59", True), (0, "17:00", False), (5, "17:05", True), (5, "17:05:01", False)],
+)
+def test_custom_grace(env, monkeypatch, late, at, allowed):
+    db, clock = env
+    monkeypatch.setattr(settings, "late_clock_in_minutes", late)
+    assign(db, "09:00", "17:00")
+    clock(at)
+    if allowed:
+        assert action(db).check_in_at == utc(D, at)
+    else:
+        denied(db, "shift_ended")
+
+
+@pytest.mark.parametrize("kind", ["on", "shift_change"])
+def test_grace_uses_overridden_finish(env, kind):
+    db, clock = env
+    assign(db)
+    override(db, kind)
+    clock("20:15")
+    assert action(db).check_in_at == utc(D, "20:15")
+    meta = db.scalar(select(AuditEvent)).metadata_json
+    assert meta["override_id"] is not None
+    assert datetime.fromisoformat(meta["scheduled_end_utc"]) == utc(D, "20:00").replace(tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize(
+    "start,end,days,at",
+    [
+        ("22:00", "06:00", 1, "06:15"),
+        ("17:00", "23:55", 1, "00:10"),
+        ("23:55", "23:50", 2, "00:05"),
+    ],
+)
+def test_late_across_midnight(env, start, end, days, at):
+    db, clock = env
+    assign(db, start, end)
+    day = D + timedelta(days=days)
+    clock(at, day)
+    assert action(db).check_in_at == utc(day, at)
+    assert db.scalar(select(AuditEvent)).metadata_json["roster_date"] == str(D)
+    assert action(db, out=True).status == "checked_out"
+    clock(at + ":01", day)
+    denied(db, "no_scheduled_shift")
+
+
+@pytest.mark.parametrize("at", ["06:03", "06:10"])
+def test_next_shift_precedes_grace(env, at):
+    db, clock = env
+    assign(db, "22:00", "06:00", day=D - timedelta(days=1))
+    current = assign(db, "06:10", "14:10")
+    clock(at)
+    action(db)
+    assert db.scalar(select(AuditEvent)).metadata_json["assignment_id"] == current.id
+
+
+def test_grace_cannot_override_approved_leave(env):
+    db, clock = env
+    assign(db, "22:00", "06:00", day=D - timedelta(days=1))
+    leave(db, "approved")
+    clock("06:05")
+    denied(db, "approved_leave")
+
+
+def test_api_late_clock_in_with_site_checks(env, monkeypatch):
+    db, clock = env
+    assign(db, "09:00", "17:00")
+    monkeypatch.setattr(settings, "geofence_enabled", True)
+    headers = {"Authorization": "Bearer " + create_access_token(3, "operator")[0]}
+    fix = {"latitude": settings.ampec_latitude, "longitude": settings.ampec_longitude, "accuracy": 8}
+    url = "/api/v1/attendance/check-in"
+    with TestClient(app) as client:
+        clock("17:10")
+        far = dict(fix, latitude=fix["latitude"] + 0.00024)
+        assert client.post(url, headers=headers, json=far).json()["error"]["code"] == "outside_geofence"
+        clock("17:15")
+        assert client.post(url, headers=headers, json=fix).status_code == 200
+        assert client.post(url, headers=headers, json=fix).status_code == 409
+        clock("17:16")
+        denial = client.post(url, headers=headers, json=fix)
+        assert denial.status_code == 403 and denial.json()["error"]["code"] == "shift_ended"
+        clock("19:00")
+        assert client.post("/api/v1/attendance/check-out", headers=headers, json=fix).status_code == 200
